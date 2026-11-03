@@ -10,11 +10,6 @@ built on [usb-nv](https://novo-lang.org/packages/usb-nv),
 [crc-nv](https://novo-lang.org/packages/crc-nv) and
 [frame-nv](https://novo-lang.org/packages/frame-nv).
 
-**Status: NOT IMPLEMENTED — interface only.** Every function is declared with
-its full signature, but every body is a `todo()` that panics when called. The
-package is published so its design can be reviewed and depended on before it
-is implemented. Version 0.1.0 will be the first working release.
-
 ## What DFU is
 
 A device that supports DFU exposes a USB interface of class 0xFE, subclass 1.
@@ -103,10 +98,10 @@ fn main() [io]
             Some(e) => println(e.message())
 ```
 
-Build and test with `novo pkg build` and `novo test`. Today `novo test` fails
-on purpose: every test reaches a `not implemented: dfu-nv.<module>.<fn>`
-panic. The tests are the specification the implementation will have to
-satisfy.
+Build and test with `novo pkg build` and `novo test`. The suites under
+`tests/` are the specification these bodies were fitted to; the two
+`*_edge_tests.nv` suites walk the other half of the surface, the one a good
+image never reaches.
 
 ## What the package contains
 
@@ -199,15 +194,18 @@ device that cannot be replaced remotely, so its state machine and its image
 parser run with no allocator, no clock and no second chance.
 
 `tests/embedded_probe.nv` is that claim as a program that either builds or
-does not. It covers `dfustate` and `dfuimg`.
+does not. It covers `dfustate` and `dfuimg` — and `dfuerr` with them, since
+both answer `?DfuError` and name the module that declares it.
 
 ```bash
 novo build --target=nrf52-qemu tests/embedded_probe.nv
 ```
 
 That command was run against this release. It produces a Cortex-M4
-executable, `embedded_probe.elf`. The probe builds; it is not run, because
-every function it calls is a `todo()` that would panic on the first line.
+executable, `embedded_probe.elf` (`.data + .bss` 4,304 B, `program`
+1,728 B, and an init-time allocation figure of 32 B marked "no allocation
+after init"). The probe is built and not run: running a Cortex-M image is a
+QEMU invocation the shard's row does not make.
 
 `dfuhost` is outside the claim. It reads a file, and one host-only function
 anywhere in a compilation unit is an undefined symbol at link time on a
@@ -272,26 +270,10 @@ No test opens a device or reads a clock. Every reply is a value the test
 writes out, every deadline is an argument, and a whole transfer is a list of
 steps.
 
-The tests compile today and fail at run, each on the
-`not implemented: dfu-nv.<module>.<fn>` panic that is its body. That is the
-expected state of an interface release. They turn green one at a time as
-bodies land.
-
-## Implementation status
-
-| Item | Implemented |
-| --- | --- |
-| Every `DFU_*` and `DFUSE_*` constant | yes (they are constants) |
-| `dfustate.DfuStatus`, `.DfuStep`, `dfuimg.DfuHeader`, `.DfuReceive`, `dfuusb.DfuFunctional`, `dfuserial.DfuSerialReq`, `.DfuSerialRsp`, `.DfuSerialXfer`, `dfuerr.DfuError` | declared |
-| `dfuhost.DfuTransport[e]`, `.DfuPlan` | declared |
-| `dfustate`: the status value, `step`, the transition table and the block arithmetic | no |
-| `dfuimg`: the header, the six checks, the signed region and the receive state | no |
-| `dfuusb`: the functional descriptor, the class requests and the bridge | no |
-| `dfuserial`: the requests, the replies and the transfer machine | no |
-| `dfuse`: the four commands, the block numbering and the file suffix | no |
-| `dfucrc.crc32`, `.crc32_start`, `.crc32_step`, `.crc32_update`, `.crc32_finish` | no |
-| `dfuerr.describe`, `.is_pre_erase`, `.is_retryable` | no |
-| `dfuhost`: the plans, the chunk arithmetic and the file reading | no |
+Every suite under `tests/` passes. Each body was fitted to the assertions
+the interface release published rather than the other way round, and the
+suites the release did not carry are the ones that reach a refusal or a
+predicate arm the shipped assertions leave alone.
 
 ## Licence
 

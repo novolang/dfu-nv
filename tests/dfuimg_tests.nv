@@ -1,9 +1,6 @@
 // dfuimg_tests.nv — the header a bootloader can trust before it
 // erases anything.
 //
-// RED ON PURPOSE: every assertion against a FUNCTION reaches
-// `not implemented: dfu-nv.dfuimg.<fn>`.
-//
 // THERE IS NO PUBLISHED VECTOR FOR THIS FORMAT, because it is this
 // package's own — every firmware tool invents one and none of them
 // agree.  What IS borrowed is the CRC: the IEEE 802.3 polynomial's
@@ -70,19 +67,19 @@ fn test_everything_checkable_is_checked_before_anything_is_erased() [io]
     test.assert(dfuimg.can_commit(h, PRODUCT, BOARD, 4096, CRC))
 
     test.case("the wrong product — a bootloader that flashed this has bricked the device")
-    test.assert(dfuimg.can_commit(h, 0x1210, BOARD, 4096, CRC) == false)
+    test.assert(not dfuimg.can_commit(h, 0x1210, BOARD, 4096, CRC))
 
     test.case("the wrong board revision, for a product whose pinout changed")
-    test.assert(dfuimg.can_commit(h, PRODUCT, 2, 4096, CRC) == false)
+    test.assert(not dfuimg.can_commit(h, PRODUCT, 2, 4096, CRC))
 
     test.case("a payload shorter than declared — a truncated download")
-    test.assert(dfuimg.can_commit(h, PRODUCT, BOARD, 4095, CRC) == false)
+    test.assert(not dfuimg.can_commit(h, PRODUCT, BOARD, 4095, CRC))
 
     test.case("a payload longer than declared")
-    test.assert(dfuimg.can_commit(h, PRODUCT, BOARD, 4097, CRC) == false)
+    test.assert(not dfuimg.can_commit(h, PRODUCT, BOARD, 4097, CRC))
 
     test.case("and a CRC that does not match — the image arrived corrupt")
-    test.assert(dfuimg.can_commit(h, PRODUCT, BOARD, 4096, 0) == false)
+    test.assert(not dfuimg.can_commit(h, PRODUCT, BOARD, 4096, 0))
 
 @test
 fn test_each_refusal_names_the_numbers_that_decided_it() [io]
@@ -92,7 +89,7 @@ fn test_each_refusal_names_the_numbers_that_decided_it() [io]
     test.assert(refused(dfuimg.check_header(h, PRODUCT, 2, 4096, CRC)))
     test.assert(refused(dfuimg.check_header(h, PRODUCT, BOARD, 4095, CRC)))
     test.assert(refused(dfuimg.check_header(h, PRODUCT, BOARD, 4096, 0)))
-    test.assert(refused(dfuimg.check_header(h, PRODUCT, BOARD, 4096, CRC)) == false)
+    test.assert(not refused(dfuimg.check_header(h, PRODUCT, BOARD, 4096, CRC)))
 
 @test
 fn test_a_board_revision_of_zero_matches_any_board() [io]
@@ -107,16 +104,16 @@ fn test_a_flag_the_bootloader_cannot_honour_is_refused_rather_than_written() [io
     let z = dfuimg.header(PRODUCT, BOARD, 1, 4096, CRC, 0, 0,
                           dfuimg.DFU_IMG_COMPRESSED)
     test.assert(dfuimg.is_compressed(z))
-    test.assert(dfuimg.can_commit(z, PRODUCT, BOARD, 4096, CRC) == false)
+    test.assert(not dfuimg.can_commit(z, PRODUCT, BOARD, 4096, CRC))
     test.assert(refused(dfuimg.check_header(z, PRODUCT, BOARD, 4096, CRC)))
 
 @test
 fn test_a_header_that_is_not_one_is_refused_on_the_magic_alone() [io]
     let junk: [u8] = [0xFF as u8, 0xD8 as u8, 0xFF as u8, 0xE0 as u8]
-    test.assert(dfuimg.has_magic(junk, 0) == false)
+    test.assert(not dfuimg.has_magic(junk, 0))
 
     let h = dfuimg.header_decode(junk, 0)
-    test.assert(dfuimg.header_is_valid(h) == false)
+    test.assert(not dfuimg.header_is_valid(h))
 
 @test
 fn test_the_signed_region_is_everything_except_the_signature_slot() [io]
@@ -124,8 +121,8 @@ fn test_the_signed_region_is_everything_except_the_signature_slot() [io]
     test.assert_eq(dfuimg.DFU_SIGNATURE_LEN, 64)
     test.assert_eq(dfuimg.signature_offset(), 0)
 
-    test.assert(dfuimg.is_signed_region(0) == false)
-    test.assert(dfuimg.is_signed_region(63) == false)
+    test.assert(not dfuimg.is_signed_region(0))
+    test.assert(not dfuimg.is_signed_region(63))
     test.assert(dfuimg.is_signed_region(64))
     test.assert(dfuimg.is_signed_region(4159))
 
@@ -143,8 +140,8 @@ fn test_an_image_that_claims_a_signature_and_has_none_is_refused() [io]
 fn test_the_version_comparison_is_numeric_and_nothing_else() [io]
     test.case("the only scheme two implementations cannot disagree about")
     test.assert(dfuimg.is_newer(0x00010300, 0x00010200))
-    test.assert(dfuimg.is_newer(0x00010200, 0x00010200) == false)
-    test.assert(dfuimg.is_newer(0x00010100, 0x00010200) == false)
+    test.assert(not dfuimg.is_newer(0x00010200, 0x00010200))
+    test.assert(not dfuimg.is_newer(0x00010100, 0x00010200))
 
 @test
 fn test_a_transfer_tracks_how_much_arrived_and_whether_it_adds_up() [io]
@@ -158,7 +155,7 @@ fn test_a_transfer_tracks_how_much_arrived_and_whether_it_adds_up() [io]
     test.assert_eq(dfuimg.received(r), 1024)
     test.assert_eq(dfuimg.remaining(r, h), 3072)
     test.assert_eq(dfuimg.receive_status(r), dfuimg.DFU_RECV_PARTIAL)
-    test.assert(dfuimg.receive_is_complete(r) == false)
+    test.assert(not dfuimg.receive_is_complete(r))
 
 @test
 fn test_more_bytes_than_declared_is_a_bad_transfer() [io]
@@ -178,7 +175,7 @@ fn test_a_finished_transfer_compares_the_final_crc_and_not_the_running_state() [
     r = dfuimg.finished(r, h, CRC)
     test.assert_eq(dfuimg.receive_status(r), dfuimg.DFU_RECV_COMPLETE)
     test.assert(dfuimg.receive_is_complete(r))
-    test.assert(refused(dfuimg.check_receive(r, h)) == false)
+    test.assert(not refused(dfuimg.check_receive(r, h)))
 
 @test
 fn test_a_transfer_whose_crc_does_not_match_is_not_complete() [io]
@@ -187,7 +184,7 @@ fn test_a_transfer_whose_crc_does_not_match_is_not_complete() [io]
     r = dfuimg.advanced(r, 4096, 0)
     r = dfuimg.finished(r, h, 0x12345678)
     test.assert_eq(dfuimg.receive_status(r), dfuimg.DFU_RECV_BAD)
-    test.assert(dfuimg.receive_is_complete(r) == false)
+    test.assert(not dfuimg.receive_is_complete(r))
     test.assert(refused(dfuimg.check_receive(r, h)))
 
 @test

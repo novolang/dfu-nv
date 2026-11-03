@@ -1,11 +1,6 @@
 // dfustate_tests.nv — the DFU 1.1 state machine: the poll timeout the
 // whole protocol runs on, and the states a request is allowed in.
 //
-// RED ON PURPOSE: every assertion against a FUNCTION reaches
-// `not implemented: dfu-nv.dfustate.<fn>`, because every body under
-// `src/` is a `todo()`.  Assertions against published CONSTANTS pass,
-// because a constant is not a stub.
-//
 // THE VECTORS ARE DFU 1.1's OWN TABLES.  The ten states are table 6.1,
 // the eight requests are table 3.2, the sixteen status codes are table
 // 6.2, and the state transition table in § 6.1 is what
@@ -120,10 +115,10 @@ fn test_the_error_state_admits_exactly_one_request() [io]
                                          dfustate.DFU_REQ_CLRSTATUS))
     test.assert(dfustate.request_allowed(dfustate.DFU_STATE_ERROR,
                                          dfustate.DFU_REQ_GETSTATUS))
-    test.assert(dfustate.request_allowed(dfustate.DFU_STATE_ERROR,
-                                         dfustate.DFU_REQ_DNLOAD) == false)
-    test.assert(dfustate.request_allowed(dfustate.DFU_STATE_ERROR,
-                                         dfustate.DFU_REQ_UPLOAD) == false)
+    test.assert(not dfustate.request_allowed(dfustate.DFU_STATE_ERROR,
+                                         dfustate.DFU_REQ_DNLOAD))
+    test.assert(not dfustate.request_allowed(dfustate.DFU_STATE_ERROR,
+                                         dfustate.DFU_REQ_UPLOAD))
 
 @test
 fn test_clearing_the_error_returns_the_device_to_idle() [io]
@@ -149,7 +144,7 @@ fn test_an_application_is_not_a_bootloader() [io]
     test.case("a DNLOAD to an application-mode device is refused, and the way in is DETACH followed by a bus reset")
     test.assert(dfustate.is_application(dfustate.DFU_STATE_APP_IDLE))
     test.assert(dfustate.is_application(dfustate.DFU_STATE_APP_DETACH))
-    test.assert(dfustate.is_application(dfustate.DFU_STATE_DFU_IDLE) == false)
+    test.assert(not dfustate.is_application(dfustate.DFU_STATE_DFU_IDLE))
 
     let st = dfustate.step(dfustate.DFU_STATE_APP_IDLE,
                            dfustate.DFU_REQ_DETACH, 0,
@@ -161,17 +156,17 @@ fn test_the_download_and_manifest_states_are_recognisable() [io]
     test.assert(dfustate.is_downloading(dfustate.DFU_STATE_DNBUSY))
     test.assert(dfustate.is_downloading(dfustate.DFU_STATE_DNLOAD_SYNC))
     test.assert(dfustate.is_downloading(dfustate.DFU_STATE_DNLOAD_IDLE))
-    test.assert(dfustate.is_downloading(dfustate.DFU_STATE_UPLOAD_IDLE) == false)
+    test.assert(not dfustate.is_downloading(dfustate.DFU_STATE_UPLOAD_IDLE))
 
     test.assert(dfustate.is_manifesting(dfustate.DFU_STATE_MANIFEST))
     test.assert(dfustate.is_manifesting(dfustate.DFU_STATE_MANIFEST_SYNC))
-    test.assert(dfustate.is_manifesting(dfustate.DFU_STATE_DFU_IDLE) == false)
+    test.assert(not dfustate.is_manifesting(dfustate.DFU_STATE_DFU_IDLE))
 
 @test
 fn test_a_device_that_cannot_speak_while_manifesting_leaves_the_host_guessing() [io]
     test.case("the one place in DFU where a host resets on a timer rather than on a signal")
     test.assert(dfustate.is_manifest_tolerant(dfustate.DFU_ATTR_MANIFEST_TOLERANT))
-    test.assert(dfustate.is_manifest_tolerant(dfustate.DFU_ATTR_CAN_DNLOAD) == false)
+    test.assert(not dfustate.is_manifest_tolerant(dfustate.DFU_ATTR_CAN_DNLOAD))
     test.assert(dfustate.is_manifest_tolerant(
         dfustate.DFU_ATTR_CAN_DNLOAD + dfustate.DFU_ATTR_MANIFEST_TOLERANT))
 

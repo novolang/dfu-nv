@@ -1,15 +1,10 @@
 [package]
 name        = "dfu-nv"
-version     = "0.0.3"
-description = "Firmware update over USB and over serial: the USB DFU 1.1 class state machine with its requests and status codes, a signed image format with a CRC-32 and a signature slot the caller fills, the object-based serial bootloader protocol over frame-nv, and a host-side updater that drives either transport.  Interface only — every body is a todo()."
+version     = "0.1.0"
+description = "Firmware update over USB and over serial: the USB DFU 1.1 class state machine with its requests and status codes, a signed image format with a CRC-32 and a signature slot the caller fills, the object-based serial bootloader protocol over frame-nv, and a host-side updater that drives either transport."
 license     = "Apache-2.0"
 
-# An INTERFACE release: every `pub fn` body is a `todo()`, so the
-# signatures and the effect rows are published and nothing is
-# implemented.  `novo pkg publish` recognises the shape and requires
-# both the draft stability and the 0.0.x version; the first
-# implementation is the 0.1.0 published over it.
-stability   = "draft"
+stability   = "experimental"
 
 # `core`, with one host module named below.
 #
@@ -24,9 +19,9 @@ stability   = "draft"
 layer       = "core"
 
 # `dfuhost` is the one module that performs: it reads the firmware file
-# and drives whichever transport the caller opened.  `[io]`, and
-# nothing else — the USB transfers and the serial writes are the
-# caller's transport, declared where that transport is.
+# and drives whichever transport the caller opened.  `[fs]`, and nothing
+# else — the USB transfers and the serial writes are the caller's
+# transport, declared where that transport is.
 host_modules = ["dfuhost"]
 
 category    = "embedded"
@@ -34,7 +29,7 @@ category    = "embedded"
 tags        = ["dfu", "firmware", "bootloader", "ota", "usb", "serial", "embedded", "crc32"]
 repository  = "https://github.com/novolang/dfu-nv"
 maintainers = ["novo-lang"]
-novo        = ">= 0.8.9"
+novo        = ">= 0.20.2"
 
 # A library: no `main`, so `novo pkg build` type-checks and
 # effect-checks every module under `src/` and writes no binary.
@@ -48,8 +43,18 @@ novo        = ">= 0.8.9"
 # `novo pkg publish` refuses a path dependency, `--dry-run` included,
 # and it is right to: a tarball carrying `../usb-nv` sends every
 # consumer to a directory that is not on their machine.  The line to
-# publish with is `usb-nv = "^0.0.1"`, and usb-nv has to be on the
-# registry first.
+# publish with is `usb-nv = "^0.1.0"`, and usb-nv has to be on the
+# registry first — the registry's newest is an interface release, so
+# the range alone would resolve to a stub whose every call panics.
+# Until usb-nv 0.1.0 is published this package's five shard rows are
+# unmeasured: see PATH-DEPENDENCIES.md in the directory above.
+#
+# THE RANGE MOVED FROM `^0.0.1` AT THE SAME TIME, and it is two
+# changes rather than one: under the caret rule a `0.0.x` range admits
+# exactly that one release, so the old range could not see usb-nv
+# 0.1.0 at all and a path line alone would not have fixed it.
+# `^0.1.0` is the range to restore — a real range rather than a
+# single-release pin, since a `^0.1.x` caret moves.
 #
 # What this buys is `dfuusb`: the DFU class is a USB interface with a
 # functional descriptor and six class requests, and writing those
@@ -58,7 +63,8 @@ novo        = ">= 0.8.9"
 # about a descriptor byte.  `dfustate` does NOT name a usb-nv type, on
 # purpose — the state machine is transport-independent and the serial
 # bootloader drives the same one.
-usb-nv = "^0.0.1"
+usb-nv = { path = "../usb-nv" }
+# usb-nv = "^0.1.0"
 
 # crc-nv for the image's CRC-32.
 #

@@ -1,0 +1,700 @@
+// dfu_edge_tests.nv — the arms a good image never takes.
+//
+// The five suites the release shipped walk the paths an update takes
+// when nothing goes wrong.  This one walks the other half, which is the
+// half a bootloader's bugs live in: a request sent in the wrong state, a
+// byte index past the table, a reply that answers another request, a
+// suffix that belongs to another product, a block that is not a command.
+//
+// The refusals are pinned by their SENTENCES rather than by "something
+// was refused", because each sentence carries the numbers that decided
+// it — `want` against `found` — and a test that only checks for a
+// refusal leaves every one of those numbers free to drift.
+
+use std.test
+use frame
+use dfucrc
+use dfuerr
+use dfuimg
+use dfuse
+use dfuserial
+use dfustate
+use dfuusb
+
+// The sentence a refusal prints, or the word for no refusal at all.
+//
+// `describe` is the package's own one-line report, so asserting against
+// it is asserting against the words a person meets — and it is where a
+// variant's numbers end up.
+fn why(e: ?DfuError) -> Str
+    match e
+        Some(err) => dfuerr.describe(err)
+        None      => "none"
+
+// The sixty-four header bytes a header renders to.
+fn header_wire(h: DfuHeader) -> [u8]
+    // A counted loop and not `list.map`: `h` is a `@value` struct, and a
+    // lambda cannot capture one (SPEC section 14.5).
+    var b: [u8] = []
+    var at = 0
+    while at < dfuimg.DFU_HEADER_LEN
+        b = list.push(b, dfuimg.header_byte(h, at) as u8)
+        at = at + 1
+    b
+
+// The sixteen suffix bytes those four numbers render to.
+fn suffix_wire(device: Int, product: Int, vendor: Int, crc: Int) -> [u8]
+    list.map(0..dfuse.DFUSE_SUFFIX_LEN, i => dfuse.suffix_byte(vendor, product, device, crc, i) as u8)
+
+// ── dfucrc: the incremental form a device keeps its state in ─────────
+
+@test
+fn test_the_incremental_crc_agrees_with_the_one_shot() [io]
+    test.case("a device folds the bytes it receives rather than holding a whole payload, so the four-call form and the one-call form have to reach the same check value")
+    let data = bytes.from_str("123456789")
+    test.assert_eq(dfucrc.crc32(data), 0xCBF43926)
+    test.assert_eq(dfucrc.crc32_finish(dfucrc.crc32_start()), 0)
+    test.assert_eq(dfucrc.crc32_finish(dfucrc.crc32_update(dfucrc.crc32_start(), data)),
+                   0xCBF43926)
+
+    test.case("and byte at a time, which is the shape a UART gives it")
+    var state = dfucrc.crc32_start()
+    let wire = bytes.to_byte_list(data)
+    for b in wire
+        state = dfucrc.crc32_step(state, b as Int)
+    test.assert_eq(dfucrc.crc32_finish(state), 0xCBF43926)
+
+// ── dfuerr: the two questions a caller asks of a refusal ─────────────
+
+@test
+fn test_every_refusal_is_classified_before_and_after_the_erase() [io]
+    test.case("the first refusals can be made before a byte is erased, which is the property a bootloader's caller most needs")
+    test.assert(dfuerr.is_pre_erase(dfuerr.DfuUnknownFormat(2, 1)))
+    test.assert(dfuerr.is_pre_erase(dfuerr.DfuLengthMismatch(10, 20)))
+    test.assert(dfuerr.is_pre_erase(dfuerr.DfuSignatureMissing))
+    test.assert(not dfuerr.is_pre_erase(dfuerr.DfuChecksumMismatch(1, 2)))
+
+    test.case("and a refusal that a second run could survive is not the same as one it could not")
+    test.assert(dfuerr.is_retryable(
+        dfuerr.DfuUnexpectedResponse(dfuserial.DFU_OP_CRC_GET, dfuserial.DFU_OP_PING)))
+    test.assert(dfuerr.is_retryable(
+        dfuerr.DfuDeviceReported(dfustate.DFU_STATUS_ERR_WRITE, dfustate.DFU_STATE_ERROR)))
+    test.assert(not dfuerr.is_retryable(dfuerr.DfuWrongProduct(1, 2)))
+
+// ── dfuimg: the header as bytes, and a transfer that went wrong ──────
+
+@test
+fn test_a_header_renders_and_decodes_back_through_its_own_bytes() [io]
+    test.case("the sixty-four bytes ARE the fields, little-endian, and a bootloader that decodes them has no other source")
+    let h = dfuimg.header(0x1209, 1, 0x00010200, 4096, 0xCBF43926,
+                          0x00027000, 0x00027100, dfuimg.DFU_IMG_COMPRESSED)
+    test.assert_eq(dfuimg.header_byte(h, -1), 0)
+    test.assert_eq(dfuimg.header_byte(h, dfuimg.DFU_HEADER_LEN), 0)
+    test.assert_eq(dfuimg.header_byte(h, 0), 0x4E)
+
+    let wire = header_wire(h)
+    test.assert(dfuimg.has_magic(wire, 0))
+    let back = dfuimg.header_decode(wire, 0)
+    test.assert_eq(dfuimg.product_id(back), 0x1209)
+    test.assert_eq(dfuimg.board_rev(back), 1)
+    test.assert_eq(dfuimg.image_version(back), 0x00010200)
+    test.assert_eq(dfuimg.payload_len(back), 4096)
+    test.assert_eq(dfuimg.payload_crc(back), 0xCBF43926)
+    test.assert_eq(dfuimg.load_address(back), 0x00027000)
+    test.assert_eq(dfuimg.entry_point(back), 0x00027100)
+    test.assert_eq(dfuimg.image_flags(back), dfuimg.DFU_IMG_COMPRESSED)
+    test.assert(dfuimg.is_compressed(back))
+
+@test
+fn test_a_buffer_too_short_for_the_magic_has_no_magic() [io]
+    let empty: [u8] = []
+    test.assert(not dfuimg.has_magic(empty, 0))
+    test.assert(not dfuimg.has_magic(empty, 0 - 1))
+
+@test
+fn test_a_header_this_build_cannot_read_is_refused_with_its_version() [io]
+    test.case("format first: an image from a newer version of this format is refused before a byte is erased")
+    let empty: [u8] = []
+    let zeroed = dfuimg.header_decode(empty, 0)
+    test.assert(not dfuimg.header_is_valid(zeroed))
+    test.assert_eq(why(dfuimg.check_header(zeroed, 0x1209, 1, 0, 0)),
+                   "the image is version 0 and this build reads 1")
+
+    test.case("and a signed image is refused as what it is here: a claim this build cannot honour, since nothing in the package can check a signature")
+    let signed = dfuimg.header(0x1209, 1, 1, 4096, 0, 0, 0, dfuimg.DFU_IMG_SIGNED)
+    test.assert_eq(why(dfuimg.check_header(signed, 0x1209, 1, 4096, 0)),
+                   "the image declares flags 1 and this bootloader cannot honour them")
+    test.assert_eq(why(dfuimg.check_header(
+                       dfuimg.header(0x1209, 1, 1, 4096, 0, 0, 0,
+                                     dfuimg.DFU_IMG_SIGNED | dfuimg.DFU_IMG_COMPRESSED),
+                       0x1209, 1, 4096, 0)),
+                   "the image declares flags 3 and this bootloader cannot honour them")
+
+@test
+fn test_a_transfer_that_arrived_bad_stays_bad() [io]
+    test.case("what arrived cannot be un-arrived, and the bytes after the fault are not part of the image either")
+    let h = dfuimg.header(0x1209, 1, 1, 50, 0, 0, 0, 0)
+    let fresh = dfuimg.receive()
+    let bad = dfuimg.advanced(fresh, 0 - 1, 0)
+    test.assert_eq(dfuimg.receive_status(bad), dfuimg.DFU_RECV_BAD)
+
+    let still_bad = dfuimg.advanced(bad, 5, 1234)
+    test.assert_eq(dfuimg.receive_status(still_bad), dfuimg.DFU_RECV_BAD)
+    test.assert_eq(dfuimg.received(still_bad), dfuimg.received(bad))
+    test.assert_eq(dfuimg.receive_status(dfuimg.finished(bad, h, 0)), dfuimg.DFU_RECV_BAD)
+
+    test.case("a zero-length block is the empty transfer, and the CRC state the caller brings is carried")
+    let nothing_yet = dfuimg.advanced(fresh, 0, 7)
+    test.assert_eq(dfuimg.receive_status(nothing_yet), dfuimg.DFU_RECV_EMPTY)
+    test.assert_eq(dfuimg.crc_state(nothing_yet), 7)
+
+    test.case("more arrived than the header declared: nothing is left to expect")
+    let over = dfuimg.advanced(fresh, 100, 0)
+    test.assert_eq(dfuimg.receive_status(over), dfuimg.DFU_RECV_PARTIAL)
+    test.assert_eq(dfuimg.remaining(over, h), 0)
+
+@test
+fn test_a_signature_slot_larger_than_the_image_covers_nothing() [io]
+    test.case("the slot is the whole header, so an image shorter than a header has no signed region at all")
+    let tiny = dfuimg.header(0x1209, 1, 1, 0 - 1, 0, 0, 0, 0)
+    test.assert_eq(dfuimg.signed_len(tiny), 0)
+
+// ── dfuse: the commands, and the suffix a file carries ───────────────
+
+@test
+fn test_the_command_renderers_refuse_an_index_off_the_end() [io]
+    test.assert_eq(dfuse.set_address_byte(0x08000000, 0 - 1), 0)
+    test.assert_eq(dfuse.set_address_byte(0x08000000, dfuse.DFUSE_SET_ADDRESS_LEN), 0)
+    test.assert_eq(dfuse.erase_page_byte(0x08004000, 0 - 1), 0)
+    test.assert_eq(dfuse.erase_page_byte(0x08004000, 2), 0x40)
+    test.assert_eq(dfuse.erase_page_byte(0x08004000, 4), 0x08)
+    test.assert_eq(dfuse.erase_page_byte(0x08004000, dfuse.DFUSE_ERASE_PAGE_LEN), 0)
+
+@test
+fn test_a_block_that_is_not_a_command_is_not_read_as_one() [io]
+    test.case("the mistake a plain DFU 1.1 device makes of DfuSe's commands: the command bytes become firmware")
+    let empty: [u8] = []
+    let data: [u8] = [0x99 as u8, 0x00 as u8, 0x00 as u8, 0x00 as u8, 0x08 as u8]
+    test.assert_eq(dfuse.command_of(empty, 0, 0), 0 - 1)
+    test.assert_eq(dfuse.command_of(data, 0, 5), 0 - 1)
+    test.assert_eq(dfuse.command_of(data, 1, 5), 0 - 1)
+    test.assert_eq(dfuse.address_of(data, 0, 4), 0 - 1)
+
+@test
+fn test_a_suffix_renders_and_decodes_back() [io]
+    let f = suffix_wire(0x0100, 0x0001, 0x1209, 0xDEADBEEF)
+    test.assert(dfuse.has_suffix(f, dfuse.DFUSE_SUFFIX_LEN))
+    test.assert_eq(dfuse.suffix_vendor(f, 16), 0x1209)
+    test.assert_eq(dfuse.suffix_product(f, 16), 0x0001)
+    test.assert_eq(dfuse.suffix_device(f, 16), 0x0100)
+    test.assert_eq(dfuse.suffix_byte(0, 0, 0, 0, 0 - 1), 0)
+    test.assert_eq(dfuse.suffix_byte(0, 0, 0, 0, dfuse.DFUSE_SUFFIX_LEN), 0)
+
+    test.case("no suffix at all is not a field that reads zero: the readers answer -1 and say so")
+    test.assert(not dfuse.has_suffix(f, 3))
+    test.assert(not dfuse.has_suffix(f, 20))
+    test.assert_eq(dfuse.suffix_vendor(f, 20), 0 - 1)
+    test.assert(not dfuse.suffix_matches(f, 20, 0x1209, 0x0001))
+    test.assert_eq(why(dfuse.check_suffix(f, 20, 0x1209, 0x0001)),
+                   "the bytes do not begin with this format's magic")
+
+@test
+fn test_a_suffix_that_names_another_vendor_or_product_is_refused_by_name() [io]
+    test.case("0xFFFF is a claim the FILE makes — 'any device' — and not a wildcard the asking device gets to pass in")
+    let f = suffix_wire(0x0100, 0x0001, 0x1209, 0xDEADBEEF)
+    test.assert(dfuse.suffix_matches(f, 16, 0x1209, 0x0001))
+    test.assert(not dfuse.suffix_matches(f, 16, 0x1210, 0x0001))
+    test.assert(not dfuse.suffix_matches(f, 16, 0x1209, 0x0002))
+    test.assert(not dfuse.suffix_matches(f, 16, 0xFFFF, 0x0001))
+    test.assert_eq(why(dfuse.check_suffix(f, 16, 0x1209, 0x0001)), "none")
+    test.assert_eq(why(dfuse.check_suffix(f, 16, 0x1209, 0x0002)),
+                   "the image is for product 1 and this device is 2")
+    test.assert_eq(why(dfuse.check_suffix(f, 16, 0x1210, 0x0001)),
+                   "the image is for product 4617 and this device is 4624")
+
+    test.case("a file that names every device is taken by every device, which is the one wildcard there is")
+    let any = suffix_wire(0x0100, 0xFFFF, 0xFFFF, 0xDEADBEEF)
+    test.assert_eq(dfuse.suffix_vendor(any, 16), 0xFFFF)
+    test.assert_eq(dfuse.suffix_product(any, 16), 0xFFFF)
+    test.assert(dfuse.suffix_matches(any, 16, 0x1209, 0x0001))
+    test.assert(dfuse.suffix_matches(any, 16, 0x0002, 0x0003))
+    test.assert_eq(why(dfuse.check_suffix(any, 16, 0x1209, 0x0001)), "none")
+
+// ── dfuserial: every arm of the request and reply tables ─────────────
+
+@test
+fn test_a_request_renders_every_byte_its_table_gives_it() [io]
+    test.case("a request cannot answer one length and render another, because both read the one table")
+    let create = dfuserial.request(dfuserial.DFU_OP_OBJECT_CREATE,
+                                   dfuserial.DFU_OBJ_DATA, 0x00001000, 0)
+    test.assert_eq(dfuserial.req_byte(create, 0 - 1), 0)
+    test.assert_eq(dfuserial.req_byte(create, dfuserial.req_len(create)), 0)
+    test.assert_eq(dfuserial.req_byte(create, 1), dfuserial.DFU_OBJ_DATA)
+    test.assert_eq(dfuserial.req_byte(create, 2), 0x00)
+    test.assert_eq(dfuserial.req_byte(create, 3), 0x10)
+    test.assert_eq(dfuserial.req_byte(create, 4), 0x00)
+    test.assert_eq(dfuserial.req_byte(create, 5), 0x00)
+
+    let notif = dfuserial.request(dfuserial.DFU_OP_RECEIPT_NOTIF_SET, 0x0011, 0, 0)
+    test.assert_eq(dfuserial.req_len(notif), 3)
+    test.assert_eq(dfuserial.req_byte(notif, 1), 0x11)
+
+    let unknown = dfuserial.request(0x7F, 0, 0, 0)
+    test.assert_eq(dfuserial.req_len(unknown), 0 - 1)
+    test.assert_eq(dfuserial.req_byte(unknown, 0), 0)
+
+@test
+fn test_a_request_decodes_from_every_opcode_that_carries_a_field() [io]
+    let empty: [u8] = []
+    test.assert_eq(dfuserial.req_op(dfuserial.req_decode(empty, 0)), 0)
+    test.assert_eq(dfuserial.req_op(dfuserial.req_decode(empty, 40)), 0)
+
+    let notif: [u8] = [0x02 as u8, 0x34 as u8, 0x12 as u8]
+    let rn = dfuserial.req_decode(notif, 0)
+    test.assert_eq(dfuserial.req_op(rn), dfuserial.DFU_OP_RECEIPT_NOTIF_SET)
+    test.assert_eq(dfuserial.req_arg(rn), 0x1234)
+
+    let ping: [u8] = [0x09 as u8, 0x42 as u8]
+    test.assert_eq(dfuserial.req_arg(dfuserial.req_decode(ping, 0)), 0x42)
+
+    test.case("a write carries everything after its opcode as payload, which stays in the caller's buffer")
+    let wr: [u8] = [0x08 as u8, 0xAA as u8, 0xBB as u8]
+    let rw = dfuserial.req_decode(wr, 0)
+    test.assert_eq(dfuserial.req_payload_len(rw), 2)
+
+    let crc: [u8] = [0x03 as u8]
+    test.assert_eq(dfuserial.req_op(dfuserial.req_decode(crc, 0)),
+                   dfuserial.DFU_OP_CRC_GET)
+
+@test
+fn test_a_request_that_cannot_be_acted_on_is_refused_with_its_byte() [io]
+    test.case("DfuBadFrame names the byte the refusal is about, because a UART gives no second chance to ask")
+    test.assert_eq(why(dfuserial.check_request(dfuserial.request(0x7F, 0, 0, 0))),
+                   "the frame does not decode at byte 0")
+    test.assert_eq(why(dfuserial.check_request(
+                       dfuserial.request(dfuserial.DFU_OP_RESPONSE, 0, 0, 0))),
+                   "the frame does not decode at byte 0")
+    test.assert_eq(why(dfuserial.check_request(
+                       dfuserial.request(dfuserial.DFU_OP_CRC_GET, 0, 0, 0 - 1))),
+                   "the frame does not decode at byte 0")
+    test.assert_eq(why(dfuserial.check_request(
+                       dfuserial.request(dfuserial.DFU_OP_OBJECT_CREATE, 0x03, 4096, 0))),
+                   "the frame does not decode at byte 1")
+    test.assert_eq(why(dfuserial.check_request(
+                       dfuserial.request(dfuserial.DFU_OP_OBJECT_CREATE,
+                                         dfuserial.DFU_OBJ_DATA, 0, 0))),
+                   "the frame does not decode at byte 2")
+    test.assert_eq(why(dfuserial.check_request(
+                       dfuserial.request(dfuserial.DFU_OP_OBJECT_CREATE,
+                                         dfuserial.DFU_OBJ_COMMAND, 4096, 0))),
+                   "none")
+
+@test
+fn test_a_response_renders_every_byte_of_every_reply_it_can_carry() [io]
+    let crc = dfuserial.response(dfuserial.DFU_OP_CRC_GET, dfuserial.DFU_RES_SUCCESS,
+                                 0x11223344, 0x07172737, 0)
+    test.assert_eq(dfuserial.rsp_byte(crc, 0 - 1), 0)
+    test.assert_eq(dfuserial.rsp_byte(crc, 11), 0)
+    test.assert_eq(dfuserial.rsp_byte(crc, 3), 0x37)
+    test.assert_eq(dfuserial.rsp_byte(crc, 6), 0x07)
+    test.assert_eq(dfuserial.rsp_byte(crc, 7), 0x44)
+    test.assert_eq(dfuserial.rsp_byte(crc, 10), 0x11)
+
+    test.case("select is the longest reply: the size, then the offset, then the CRC")
+    let sel = dfuserial.response(dfuserial.DFU_OP_OBJECT_SELECT, dfuserial.DFU_RES_SUCCESS,
+                                 0x11223344, 0x07172737, 0x0A0B0C0D)
+    test.assert_eq(dfuserial.rsp_byte(sel, 3), 0x0D)
+    test.assert_eq(dfuserial.rsp_byte(sel, 6), 0x0A)
+    test.assert_eq(dfuserial.rsp_byte(sel, 7), 0x37)
+    test.assert_eq(dfuserial.rsp_byte(sel, 11), 0x44)
+    test.assert_eq(dfuserial.rsp_byte(sel, 14), 0x11)
+
+    let mtu = dfuserial.response(dfuserial.DFU_OP_MTU_GET, dfuserial.DFU_RES_SUCCESS,
+                                 0, 0, 0x0140)
+    test.assert_eq(dfuserial.rsp_byte(mtu, 3), 0x40)
+    test.assert_eq(dfuserial.rsp_byte(mtu, 4), 0x01)
+
+@test
+fn test_a_response_decodes_from_the_opcode_its_own_length_tables_give_it() [io]
+    let empty: [u8] = []
+    test.assert_eq(dfuserial.rsp_op(dfuserial.rsp_decode(empty, 0)), 0)
+    let wrong: [u8] = [0x01 as u8, 0x03 as u8, 0x01 as u8]
+    test.assert_eq(dfuserial.rsp_op(dfuserial.rsp_decode(wrong, 0)), 0)
+
+    test.case("select answers with three numbers, crc with two, mtu with one, and the rest with none")
+    let sel: [u8] = [0x60 as u8, 0x06 as u8, 0x01 as u8,
+                     0x0D as u8, 0x0C as u8, 0x0B as u8, 0x0A as u8,
+                     0x37 as u8, 0x27 as u8, 0x17 as u8, 0x07 as u8,
+                     0x44 as u8, 0x33 as u8, 0x22 as u8, 0x11 as u8]
+    let r = dfuserial.rsp_decode(sel, 0)
+    test.assert_eq(dfuserial.rsp_size(r), 0x0A0B0C0D)
+    test.assert_eq(dfuserial.rsp_offset(r), 0x07172737)
+    test.assert_eq(dfuserial.rsp_crc(r), 0x11223344)
+
+    let mtu: [u8] = [0x60 as u8, 0x07 as u8, 0x01 as u8, 0x40 as u8, 0x01 as u8]
+    test.assert_eq(dfuserial.rsp_size(dfuserial.rsp_decode(mtu, 0)), 0x0140)
+
+    let plain: [u8] = [0x60 as u8, 0x04 as u8, 0x01 as u8]
+    test.assert_eq(dfuserial.rsp_op(dfuserial.rsp_decode(plain, 0)),
+                   dfuserial.DFU_OP_OBJECT_EXECUTE)
+    test.case("and a reply that carries no field is three bytes of opcode, answer and result, which is what every other reply starts with")
+    test.assert_eq(dfuserial.rsp_byte(dfuserial.rsp_decode(plain, 0), 2), 0x01)
+
+@test
+fn test_a_reply_that_answers_another_request_is_refused_before_its_result_is_read() [io]
+    let q = dfuserial.request(dfuserial.DFU_OP_CRC_GET, 0, 0, 0)
+    let ok = dfuserial.response(dfuserial.DFU_OP_CRC_GET, dfuserial.DFU_RES_SUCCESS, 0, 0, 0)
+    test.assert_eq(why(dfuserial.check_response(ok, q)), "none")
+
+    test.case("a stale reply is a reply to another request, and its own result code says nothing about this one")
+    let stale = dfuserial.response(dfuserial.DFU_OP_OBJECT_SELECT,
+                                   dfuserial.DFU_RES_SUCCESS, 0, 0, 0)
+    test.assert_eq(why(dfuserial.check_response(stale, q)),
+                   "the device answered request 6 where 3 was sent")
+
+    test.case("and a serial device answers with its reason rather than stalling, so the number is the whole report")
+    let reported = dfuserial.response(dfuserial.DFU_OP_CRC_GET,
+                                      dfuserial.DFU_RES_OPERATION_FAILED, 0, 0, 0)
+    test.assert_eq(why(dfuserial.check_response(reported, q)),
+                   "the device reported status 10 in state 0")
+
+@test
+fn test_every_result_and_opcode_has_its_own_name() [io]
+    test.case("a log line, a test name or a menu entry is built from this word, so a missing one is silent")
+    test.assert_eq(dfuserial.result_name(dfuserial.DFU_RES_SUCCESS), "SUCCESS")
+    test.assert_eq(dfuserial.result_name(dfuserial.DFU_RES_OP_NOT_SUPPORTED),
+                   "OP_NOT_SUPPORTED")
+    test.assert_eq(dfuserial.result_name(dfuserial.DFU_RES_INVALID_PARAMETER),
+                   "INVALID_PARAMETER")
+    test.assert_eq(dfuserial.result_name(dfuserial.DFU_RES_INSUFFICIENT_RESOURCES),
+                   "INSUFFICIENT_RESOURCES")
+    test.assert_eq(dfuserial.result_name(dfuserial.DFU_RES_INVALID_OBJECT), "INVALID_OBJECT")
+    test.assert_eq(dfuserial.result_name(dfuserial.DFU_RES_UNSUPPORTED_TYPE),
+                   "UNSUPPORTED_TYPE")
+    test.assert_eq(dfuserial.result_name(dfuserial.DFU_RES_OPERATION_NOT_PERMITTED),
+                   "OPERATION_NOT_PERMITTED")
+    test.assert_eq(dfuserial.result_name(dfuserial.DFU_RES_OPERATION_FAILED),
+                   "OPERATION_FAILED")
+    test.assert_eq(dfuserial.result_name(0x7F),
+                   "result 127 is not one this protocol names")
+
+    test.assert_eq(dfuserial.op_name(dfuserial.DFU_OP_PROTOCOL_VERSION), "PROTOCOL_VERSION")
+    test.assert_eq(dfuserial.op_name(dfuserial.DFU_OP_OBJECT_CREATE), "OBJECT_CREATE")
+    test.assert_eq(dfuserial.op_name(dfuserial.DFU_OP_RECEIPT_NOTIF_SET), "RECEIPT_NOTIF_SET")
+    test.assert_eq(dfuserial.op_name(dfuserial.DFU_OP_CRC_GET), "CRC_GET")
+    test.assert_eq(dfuserial.op_name(dfuserial.DFU_OP_OBJECT_EXECUTE), "OBJECT_EXECUTE")
+    test.assert_eq(dfuserial.op_name(dfuserial.DFU_OP_OBJECT_SELECT), "OBJECT_SELECT")
+    test.assert_eq(dfuserial.op_name(dfuserial.DFU_OP_MTU_GET), "MTU_GET")
+    test.assert_eq(dfuserial.op_name(dfuserial.DFU_OP_OBJECT_WRITE), "OBJECT_WRITE")
+    test.assert_eq(dfuserial.op_name(dfuserial.DFU_OP_PING), "PING")
+    test.assert_eq(dfuserial.op_name(dfuserial.DFU_OP_RESPONSE), "RESPONSE")
+    test.assert_eq(dfuserial.op_name(0x7F), "opcode 127 is not one this protocol names")
+
+@test
+fn test_a_transfer_that_has_not_failed_has_no_fault() [io]
+    test.assert_eq(why(dfuserial.xfer_fault(dfuserial.xfer())), "none")
+
+    test.case("and a checksum that disagrees is reported with both numbers, not as a bare failure")
+    var x = dfuserial.xfer()
+    x = dfuserial.created(x, dfuserial.DFU_OBJ_DATA, 4096)
+    x = dfuserial.written(x, 4096)
+    x = dfuserial.verified(x, dfuserial.response(dfuserial.DFU_OP_CRC_GET,
+                                                 dfuserial.DFU_RES_SUCCESS,
+                                                 0xABCD, 4096, 0),
+                           0x1234)
+    test.assert_eq(dfuserial.xfer_state(x), dfuserial.DFU_XFER_FAILED)
+    test.assert_eq(why(dfuserial.xfer_fault(x)),
+                   "the payload is 4096 and the header's CRC-32 is 43981")
+
+// ── dfustate: the status byte, the step table and the names ──────────
+
+@test
+fn test_a_status_reply_is_six_bytes_and_the_seventh_is_zero() [io]
+    let s = dfustate.status(dfustate.DFU_STATUS_ERR_WRITE, 0x123456,
+                            dfustate.DFU_STATE_ERROR, 7)
+    test.assert_eq(dfustate.status_byte(s, 0), dfustate.DFU_STATUS_ERR_WRITE)
+    test.assert_eq(dfustate.status_byte(s, 3), 0x12)
+    test.assert_eq(dfustate.status_byte(s, 4), dfustate.DFU_STATE_ERROR)
+    test.assert_eq(dfustate.status_byte(s, 5), 7)
+    test.assert_eq(dfustate.status_byte(s, 6), 0)
+    test.assert_eq(dfustate.status_byte(s, 0 - 1), 0)
+
+@test
+fn test_a_status_a_device_could_not_have_reported_is_refused() [io]
+    test.case("everything a device reports is inside a range the specification tabulates, and -1s are a reply that never arrived")
+    test.assert_eq(why(dfustate.check_status(
+                       dfustate.status(0, 0, dfustate.DFU_STATE_DFU_IDLE, 0))),
+                       "none")
+    test.assert_eq(why(dfustate.check_status(dfustate.status(0, 0, 99, 0))),
+                   "the device reported status 0 in state 99")
+    test.assert_eq(why(dfustate.check_status(dfustate.status(0, 0x1000000, 0, 0))),
+                   "the device reported status 0 in state 0")
+    test.assert_eq(why(dfustate.check_status(dfustate.status(0 - 1, 0 - 1, 0 - 1, 0 - 1))),
+                   "the device reported status -1 in state -1")
+
+@test
+fn test_a_getstatus_that_asks_for_no_wait_carries_the_request_the_state_implies() [io]
+    test.case("what a caller owes after a poll the device answered without a timeout")
+    let idle = dfustate.status(0, 0, dfustate.DFU_STATE_DFU_IDLE, 0)
+    test.assert_eq(dfustate.step_action(dfustate.step(dfustate.DFU_STATE_DFU_IDLE,
+                                                      dfustate.DFU_REQ_GETSTATUS, 0, idle)),
+                   dfustate.DFU_ACT_NONE)
+    let sync = dfustate.status(0, 0, dfustate.DFU_STATE_DNLOAD_SYNC, 0)
+    test.assert_eq(dfustate.step_action(dfustate.step(dfustate.DFU_STATE_DNLOAD_SYNC,
+                                                      dfustate.DFU_REQ_GETSTATUS, 0, sync)),
+                   dfustate.DFU_ACT_SEND_BLOCK)
+    let up = dfustate.status(0, 0, dfustate.DFU_STATE_UPLOAD_IDLE, 0)
+    test.assert_eq(dfustate.step_action(dfustate.step(dfustate.DFU_STATE_UPLOAD_IDLE,
+                                                      dfustate.DFU_REQ_GETSTATUS, 0, up)),
+                   dfustate.DFU_ACT_READ_BLOCK)
+    let err = dfustate.status(dfustate.DFU_STATUS_ERR_WRITE, 0, dfustate.DFU_STATE_ERROR, 0)
+    test.assert_eq(dfustate.step_action(dfustate.step(dfustate.DFU_STATE_ERROR,
+                                                      dfustate.DFU_REQ_GETSTATUS, 0, err)),
+                   dfustate.DFU_ACT_CLEAR_ERROR)
+
+@test
+fn test_the_getstatus_that_begins_manifestation_is_what_moves_it_on() [io]
+    let sync = dfustate.status(0, 0, dfustate.DFU_STATE_MANIFEST_SYNC, 0)
+    let st = dfustate.step(dfustate.DFU_STATE_MANIFEST_SYNC,
+                           dfustate.DFU_REQ_GETSTATUS, 0, sync)
+    test.assert_eq(dfustate.step_action(st), dfustate.DFU_ACT_MANIFEST)
+    test.assert_eq(dfustate.step_next_state(st), dfustate.DFU_STATE_MANIFEST)
+
+    let man = dfustate.status(0, 0, dfustate.DFU_STATE_MANIFEST, 0)
+    let st2 = dfustate.step(dfustate.DFU_STATE_MANIFEST, dfustate.DFU_REQ_GETSTATUS, 0, man)
+    test.assert_eq(dfustate.step_action(st2), dfustate.DFU_ACT_RESET)
+    test.assert_eq(dfustate.step_next_state(st2), dfustate.DFU_STATE_MANIFEST_WAIT_RESET)
+
+@test
+fn test_an_upload_asks_for_a_block_only_when_it_asked_for_one() [io]
+    let s = dfustate.status(0, 0, dfustate.DFU_STATE_UPLOAD_IDLE, 0)
+    let st = dfustate.step(dfustate.DFU_STATE_UPLOAD_IDLE, dfustate.DFU_REQ_UPLOAD, 64, s)
+    test.assert_eq(dfustate.step_action(st), dfustate.DFU_ACT_READ_BLOCK)
+    test.assert_eq(dfustate.step_len(st), 64)
+
+    let zero = dfustate.step(dfustate.DFU_STATE_UPLOAD_IDLE, dfustate.DFU_REQ_UPLOAD, 0, s)
+    test.assert_eq(dfustate.step_action(zero), dfustate.DFU_ACT_NONE)
+    test.assert_eq(dfustate.step_next_state(zero), dfustate.DFU_STATE_DFU_IDLE)
+
+@test
+fn test_a_detach_from_a_bootloader_leaves_the_state_where_it_was() [io]
+    let s = dfustate.status(0, 0, dfustate.DFU_STATE_DFU_IDLE, 0)
+    let detach = dfustate.step(dfustate.DFU_STATE_DFU_IDLE, dfustate.DFU_REQ_DETACH, 0, s)
+    test.assert_eq(dfustate.step_action(detach), dfustate.DFU_ACT_RESET)
+    test.assert_eq(dfustate.step_next_state(detach), dfustate.DFU_STATE_DFU_IDLE)
+
+    let ab = dfustate.step(dfustate.DFU_STATE_DFU_IDLE, dfustate.DFU_REQ_ABORT, 0, s)
+    test.assert_eq(dfustate.step_action(ab), dfustate.DFU_ACT_NONE)
+    test.assert_eq(dfustate.step_next_state(ab), dfustate.DFU_STATE_DFU_IDLE)
+    test.assert_eq(why(dfustate.step_fault(ab)), "none")
+
+    test.case("a request the state does not admit is refused with the state it was sent in, which is what a stall cannot explain")
+    let unknown = dfustate.step(dfustate.DFU_STATE_DFU_IDLE, 9, 0, s)
+    test.assert_eq(dfustate.step_action(unknown), dfustate.DFU_ACT_REFUSED)
+    test.assert_eq(dfustate.step_status(unknown), dfustate.DFU_STATUS_ERR_STALLEDPKT)
+    test.assert_eq(dfustate.step_len(unknown), 9)
+    test.assert_eq(why(dfustate.step_fault(unknown)),
+                   "request 9 is not allowed in state 2")
+
+@test
+fn test_every_state_admits_the_requests_the_protocol_gives_it() [io]
+    test.assert(dfustate.request_allowed(dfustate.DFU_STATE_UPLOAD_IDLE,
+                                         dfustate.DFU_REQ_UPLOAD))
+    test.assert(dfustate.request_allowed(dfustate.DFU_STATE_UPLOAD_IDLE,
+                                         dfustate.DFU_REQ_ABORT))
+    test.assert(dfustate.request_allowed(dfustate.DFU_STATE_DNLOAD_SYNC,
+                                         dfustate.DFU_REQ_ABORT))
+    test.assert(dfustate.request_allowed(dfustate.DFU_STATE_DNBUSY,
+                                         dfustate.DFU_REQ_ABORT))
+    test.assert(dfustate.request_allowed(dfustate.DFU_STATE_MANIFEST_SYNC,
+                                         dfustate.DFU_REQ_ABORT))
+    test.assert(not dfustate.request_allowed(dfustate.DFU_STATE_MANIFEST,
+                                             dfustate.DFU_REQ_DNLOAD))
+    test.assert(not dfustate.request_allowed(dfustate.DFU_STATE_MANIFEST_WAIT_RESET,
+                                             dfustate.DFU_REQ_DNLOAD))
+    test.case("but the two that only ask are valid in every state, which is how a host learns what went wrong")
+    test.assert(dfustate.request_allowed(dfustate.DFU_STATE_MANIFEST, dfustate.DFU_REQ_GETSTATUS))
+
+@test
+fn test_a_block_size_of_zero_is_the_empty_final_block_and_nothing_else() [io]
+    test.case("a caller that has not read the functional descriptor yet has a block size of zero, not a division by zero")
+    test.assert_eq(dfustate.block_count(4096, 0), 1)
+    test.assert_eq(dfustate.block_count(0, 0), 1)
+
+@test
+fn test_every_state_request_and_status_has_a_name() [io]
+    test.assert_eq(dfustate.state_name(dfustate.DFU_STATE_APP_IDLE), "appIDLE")
+    test.assert_eq(dfustate.state_name(dfustate.DFU_STATE_APP_DETACH), "appDETACH")
+    test.assert_eq(dfustate.state_name(dfustate.DFU_STATE_DFU_IDLE), "dfuIDLE")
+    test.assert_eq(dfustate.state_name(dfustate.DFU_STATE_DNLOAD_SYNC), "dfuDNLOAD-SYNC")
+    test.assert_eq(dfustate.state_name(dfustate.DFU_STATE_DNBUSY), "dfuDNBUSY")
+    test.assert_eq(dfustate.state_name(dfustate.DFU_STATE_DNLOAD_IDLE), "dfuDNLOAD-IDLE")
+    test.assert_eq(dfustate.state_name(dfustate.DFU_STATE_MANIFEST_SYNC), "dfuMANIFEST-SYNC")
+    test.assert_eq(dfustate.state_name(dfustate.DFU_STATE_MANIFEST), "dfuMANIFEST")
+    test.assert_eq(dfustate.state_name(dfustate.DFU_STATE_MANIFEST_WAIT_RESET),
+                   "dfuMANIFEST-WAIT-RESET")
+    test.assert_eq(dfustate.state_name(dfustate.DFU_STATE_UPLOAD_IDLE), "dfuUPLOAD-IDLE")
+    test.assert_eq(dfustate.state_name(dfustate.DFU_STATE_ERROR), "dfuERROR")
+    test.assert_eq(dfustate.state_name(42), "unknown")
+
+    test.assert_eq(dfustate.request_name(dfustate.DFU_REQ_DETACH), "DFU_DETACH")
+    test.assert_eq(dfustate.request_name(dfustate.DFU_REQ_DNLOAD), "DFU_DNLOAD")
+    test.assert_eq(dfustate.request_name(dfustate.DFU_REQ_UPLOAD), "DFU_UPLOAD")
+    test.assert_eq(dfustate.request_name(dfustate.DFU_REQ_GETSTATUS), "DFU_GETSTATUS")
+    test.assert_eq(dfustate.request_name(dfustate.DFU_REQ_CLRSTATUS), "DFU_CLRSTATUS")
+    test.assert_eq(dfustate.request_name(dfustate.DFU_REQ_GETSTATE), "DFU_GETSTATE")
+    test.assert_eq(dfustate.request_name(dfustate.DFU_REQ_ABORT), "DFU_ABORT")
+    test.assert_eq(dfustate.request_name(42), "unknown")
+
+    test.assert_eq(dfustate.status_name(dfustate.DFU_STATUS_OK), "OK")
+    test.assert_eq(dfustate.status_name(dfustate.DFU_STATUS_ERR_TARGET), "errTARGET")
+    test.assert_eq(dfustate.status_name(dfustate.DFU_STATUS_ERR_FILE), "errFILE")
+    test.assert_eq(dfustate.status_name(dfustate.DFU_STATUS_ERR_WRITE), "errWRITE")
+    test.assert_eq(dfustate.status_name(dfustate.DFU_STATUS_ERR_ERASE), "errERASE")
+    test.assert_eq(dfustate.status_name(dfustate.DFU_STATUS_ERR_CHECK_ERASED),
+                   "errCHECK_ERASED")
+    test.assert_eq(dfustate.status_name(dfustate.DFU_STATUS_ERR_PROG), "errPROG")
+    test.assert_eq(dfustate.status_name(dfustate.DFU_STATUS_ERR_VERIFY), "errVERIFY")
+    test.assert_eq(dfustate.status_name(dfustate.DFU_STATUS_ERR_ADDRESS), "errADDRESS")
+    test.assert_eq(dfustate.status_name(dfustate.DFU_STATUS_ERR_NOTDONE), "errNOTDONE")
+    test.assert_eq(dfustate.status_name(dfustate.DFU_STATUS_ERR_FIRMWARE), "errFIRMWARE")
+    test.assert_eq(dfustate.status_name(dfustate.DFU_STATUS_ERR_VENDOR), "errVENDOR")
+    test.assert_eq(dfustate.status_name(dfustate.DFU_STATUS_ERR_USBR), "errUSBR")
+    test.assert_eq(dfustate.status_name(dfustate.DFU_STATUS_ERR_POR), "errPOR")
+    test.assert_eq(dfustate.status_name(dfustate.DFU_STATUS_ERR_UNKNOWN), "errUNKNOWN")
+    test.assert_eq(dfustate.status_name(dfustate.DFU_STATUS_ERR_STALLEDPKT), "errSTALLEDPKT")
+    test.assert_eq(dfustate.status_name(42), "unknown")
+
+// ── dfuusb: the descriptor bytes and the setup-packet gate ───────────
+
+@test
+fn test_a_functional_descriptor_renders_nine_bytes_and_no_more() [io]
+    let f = dfuusb.functional(dfustate.DFU_ATTR_CAN_DNLOAD, 5000, 64, 0x011A)
+    test.assert_eq(dfuusb.functional_byte(f, 0 - 1), 0)
+    test.assert_eq(dfuusb.functional_byte(f, 3), 0x88)
+    test.assert_eq(dfuusb.functional_byte(f, 4), 0x13)
+    test.assert_eq(dfuusb.functional_byte(f, 7), 0x1A)
+    test.assert_eq(dfuusb.functional_byte(f, 8), 0x01)
+    test.assert_eq(dfuusb.functional_byte(f, dfuusb.DFU_FUNCTIONAL_LEN), 0)
+
+    test.case("a short buffer is not a descriptor: the zeroed one it answers carries a transfer size of zero")
+    let empty: [u8] = []
+    test.assert_eq(dfuusb.transfer_size(dfuusb.functional_decode(empty, 0)), 0)
+    test.assert_eq(dfuusb.transfer_size(dfuusb.functional_decode(empty, 0 - 1)), 0)
+
+@test
+fn test_a_setup_packet_that_is_class_but_not_an_interface_request_is_not_a_dfu_request() [io]
+    test.case("a class request to the device rather than to the interface is refused, and so is a request code outside the seven")
+    let to_device = usbctl.setup(0x20, dfustate.DFU_REQ_DNLOAD, 0, 0, 64)
+    test.assert_eq(dfuusb.request_of(to_device), 0 - 1)
+    let other = usbctl.setup(0x21, 0x10, 0, 0, 0)
+    test.assert_eq(dfuusb.request_of(other), 0 - 1)
+    let in_range = usbctl.setup(0x21, dfustate.DFU_REQ_ABORT, 0, 0, 0)
+    test.assert_eq(dfuusb.request_of(in_range), dfustate.DFU_REQ_ABORT)
+
+// ── The boundaries a mutation battery found unobserved ───────────────
+
+@test
+fn test_a_header_whose_flags_the_format_defines_is_well_formed_and_one_past_them_is_not() [io]
+    test.case("the flag byte has four bits worth of meaning — signed, compressed, encrypted, delta — and a bit above them is a header this build cannot read")
+    test.assert(dfuimg.header_is_valid(
+                dfuimg.header(0x1209, 1, 1, 0, 0, 0, 0, dfuimg.DFU_IMG_DELTA)))
+    test.assert(dfuimg.header_is_valid(
+                dfuimg.header(0x1209, 1, 1, 0, 0, 0, 0, dfuimg.DFU_IMG_SIGNED)))
+    test.assert(not dfuimg.header_is_valid(
+                dfuimg.header(0x1209, 1, 1, 0, 0, 0, 0, 0x10)))
+
+@test
+fn test_a_poll_timeout_the_device_could_have_reported_is_not_refused_for_being_long() [io]
+    test.case("bwPollTimeout is twenty-four bits wide, so a device erasing a large sector is allowed to ask for more than the sixteen bits a small reply would hold")
+    test.assert_eq(why(dfustate.check_status(
+                       dfustate.status(0, 0x10000, dfustate.DFU_STATE_DFU_IDLE, 0))),
+                       "none")
+    test.assert_eq(why(dfustate.check_status(
+                       dfustate.status(0, 0xFFFFFF, dfustate.DFU_STATE_DFU_IDLE, 0))),
+                       "none")
+    test.assert_eq(why(dfustate.check_status(
+                       dfustate.status(0, 0x1000000, dfustate.DFU_STATE_DFU_IDLE, 0))),
+                   "the device reported status 0 in state 2")
+
+@test
+fn test_an_mtu_reply_is_four_number_bytes_and_the_byte_past_them_is_not_one_of_them() [io]
+    test.case("the length table is what stops a read of an MTU reply from walking into the byte after it, and a frame size with a third byte set is what tells a longer table from a shorter one")
+    let r = dfuserial.response(dfuserial.DFU_OP_MTU_GET, dfuserial.DFU_RES_SUCCESS,
+                               0, 0, 0x00010040)
+    test.assert_eq(dfuserial.rsp_byte(r, 3), 0x40)
+    test.assert_eq(dfuserial.rsp_byte(r, 4), 0x00)
+    test.assert_eq(dfuserial.rsp_byte(r, 5), 0)
+
+@test
+fn test_a_frame_carries_the_payload_the_frame_size_leaves_it() [io]
+    test.case("a host that filled the frame would produce one the device drops, silently, since a dropped frame on a UART is indistinguishable from noise")
+    test.assert_eq(dfuserial.payload_per_frame(64), 56)
+    test.assert_eq(dfuserial.payload_per_frame(9), 1)
+
+@test
+fn test_a_transfer_size_that_exactly_fits_the_staging_buffer_is_allowed() [io]
+    test.case("a device whose wTransferSize equals its staging buffer is the normal case, and refusing it would refuse every device that reports its buffer honestly")
+    let exact = dfuusb.functional(dfustate.DFU_ATTR_CAN_DNLOAD, 5000, 512, 0x0110)
+    test.assert_eq(why(dfuusb.check_functional(exact, 512)), "none")
+    let over = dfuusb.functional(dfustate.DFU_ATTR_CAN_DNLOAD, 5000, 513, 0x0110)
+    test.assert_eq(why(dfuusb.check_functional(over, 512)),
+                   "an object of 513 bytes does not fit the 512-byte staging buffer")
+
+// ── the frame size at large MTUs ────────────────────────────────────
+
+// The payload frame-nv would carry in a frame of at most `mtu` bytes:
+// the largest one whose opcode and payload encode within the MTU.
+fn payload_by_frame_nv(mtu: Int) -> Int
+    var best = 0
+    var n = 1
+    while frame.max_encoded_len(n) <= mtu
+        best = n - 1
+        n = n + 1
+    best
+
+@test
+fn test_the_payload_a_frame_carries_fits_the_frame_at_every_mtu() [io]
+    test.case("every MTU up to 700, which crosses the COBS block size and the length prefix's growth")
+    for mtu in 0..701
+        test.assert_eq(dfuserial.payload_per_frame(mtu), payload_by_frame_nv(mtu))
+    test.case("and the sizes a long frame reaches")
+    for mtu in [1000, 1023, 1024, 4096, 16500, 20000]
+        test.assert_eq(dfuserial.payload_per_frame(mtu), payload_by_frame_nv(mtu))
+    test.case("and the frame for that payload is never longer than the MTU")
+    test.assert(frame.max_encoded_len(1 + dfuserial.payload_per_frame(512)) <= 512)
+    test.assert(frame.max_encoded_len(1 + dfuserial.payload_per_frame(136)) <= 136)
+
+// The same payload, found by bisection, for the MTUs at which walking the
+// lengths one at a time would take millions of steps.  The encoded length
+// never shrinks as the payload grows, which is what a bisection needs.
+fn payload_by_bisection(mtu: Int) -> Int
+    var fits = 0
+    var too_long = mtu + 1
+    while too_long - fits > 1
+        let mid = (fits + too_long) / 2
+        if frame.max_encoded_len(mid) <= mtu
+            fits = mid
+        else
+            too_long = mid
+    if fits < 1
+        0
+    else
+        fits - 1
+
+@test
+fn test_the_payload_follows_the_length_prefix_where_it_grows_past_two_bytes() [io]
+    test.case("a frame of 16456 bytes leaves room for 16384 bytes of opcode and payload behind a two-byte prefix, but 16384 takes a three-byte prefix, so the answer stops at 16383 less the opcode")
+    test.assert_eq(dfuserial.payload_per_frame(16456), 16382)
+    for mtu in [16455, 16456, 16457, 16458, 16459]
+        test.assert_eq(dfuserial.payload_per_frame(mtu), payload_by_bisection(mtu))
+    test.case("a frame of 2105417 bytes leaves room for 2097152 bytes behind a three-byte prefix, but 2097152 takes a four-byte prefix, so the answer is the body less the trailer and the four-byte prefix, less the opcode")
+    test.assert_eq(dfuserial.payload_per_frame(2105417), 2097150)
+    for mtu in [2105415, 2105416, 2105417, 2105418, 2105419, 2200000]
+        test.assert_eq(dfuserial.payload_per_frame(mtu), payload_by_bisection(mtu))
+
+@test
+fn test_a_frame_too_small_for_one_payload_byte_carries_none() [io]
+    test.assert_eq(dfuserial.payload_per_frame(8), 0)
+    test.assert_eq(dfuserial.payload_per_frame(0), 0)
+    test.assert_eq(dfuserial.payload_per_frame(-5), 0)

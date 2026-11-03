@@ -1,8 +1,6 @@
 // dfuimg.nv — the image format: a header a bootloader can trust before
 // it erases anything.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // THE HEADER EXISTS SO THAT ERASING IS THE LAST THING THAT HAPPENS.  A
 // bootloader that erases the application slot and then discovers the
 // image is for another product, or truncated, or corrupt, has bricked
@@ -38,6 +36,50 @@
 // number — which is what lets a device with a CRC peripheral in
 // silicon pass its hardware's answer in, and what keeps this module
 // out of any dependency's module closure.
+
+use dfuerr
+
+// ── Private helpers ──────────────────────────────────────────────────
+
+// A little-endian word's `i`-th byte, low byte first.
+fn word_byte(v: Int, i: Int) -> Int
+    (v >>> (i * 8)) & 0xFF
+
+// The byte at `at` of a caller's buffer as an Int.  Every caller
+// checks the buffer's length first, so this one is a cast and nothing
+// else.
+fn wire_byte(buf: [u8], at: Int) -> Int
+    buf[at] as Int
+
+// A little-endian thirty-two-bit field at `off`.
+fn word_value(buf: [u8], off: Int) -> Int
+    wire_byte(buf, off) | (wire_byte(buf, off + 1) << 8) | (wire_byte(buf, off + 2) << 16)
+        | (wire_byte(buf, off + 3) << 24)
+
+// `i`-th byte of the magic, which is the first four bytes of every
+// header.
+fn magic_byte(i: Int) -> Int
+    word_byte(DFU_MAGIC, i)
+
+// The most bytes one advance may carry: a single control transfer's
+// data stage, which is the same bound usb-nv's `check_setup` refuses
+// above.  `advanced` has no header to compare an arrival against, so
+// this is what "more bytes than declared" means to it — a transfer
+// that grew a stage is not one this format describes.
+const DFU_MAX_TRANSFER = 4096
+
+// The header's field offsets, in the order the sixty-four bytes carry
+// them.  The four reserved bytes after `flags` are left zero, which is
+// what a later version of this format reads.
+const H_FORMAT = 4
+const H_PRODUCT = 8
+const H_BOARD = 12
+const H_VERSION = 16
+const H_PAYLOAD_LEN = 20
+const H_PAYLOAD_CRC = 24
+const H_LOAD = 28
+const H_ENTRY = 32
+const H_FLAGS = 36
 
 // ── The header ───────────────────────────────────────────────────────
 
@@ -124,59 +166,61 @@ pub const DFU_IMG_DELTA = 0x08
 // ```
 pub fn header(product_id: Int, board_rev: Int, version: Int, payload_len: Int, payload_crc: Int,
               load_address: Int, entry_point: Int, flags: Int) -> DfuHeader []
-    todo("dfu-nv.dfuimg.header")
+    DfuHeader { format: DFU_FORMAT_VERSION, product_id: product_id, board_rev: board_rev,
+                version: version, payload_len: payload_len, payload_crc: payload_crc,
+                load_address: load_address, entry_point: entry_point, flags: flags }
 
 // The format version.
 pub fn format_version(h: DfuHeader) -> Int []
-    todo("dfu-nv.dfuimg.format_version")
+    h.format
 
 // The product identifier.
 pub fn product_id(h: DfuHeader) -> Int []
-    todo("dfu-nv.dfuimg.product_id")
+    h.product_id
 
 // The board revision, or 0 for any.
 pub fn board_rev(h: DfuHeader) -> Int []
-    todo("dfu-nv.dfuimg.board_rev")
+    h.board_rev
 
 // The firmware version.
 pub fn image_version(h: DfuHeader) -> Int []
-    todo("dfu-nv.dfuimg.image_version")
+    h.version
 
 // How many payload bytes follow.
 pub fn payload_len(h: DfuHeader) -> Int []
-    todo("dfu-nv.dfuimg.payload_len")
+    h.payload_len
 
 // The declared CRC-32 over the payload.
 pub fn payload_crc(h: DfuHeader) -> Int []
-    todo("dfu-nv.dfuimg.payload_crc")
+    h.payload_crc
 
 // Where the payload is written.
 pub fn load_address(h: DfuHeader) -> Int []
-    todo("dfu-nv.dfuimg.load_address")
+    h.load_address
 
 // Where execution starts.
 pub fn entry_point(h: DfuHeader) -> Int []
-    todo("dfu-nv.dfuimg.entry_point")
+    h.entry_point
 
 // The `DFU_IMG_*` flags.
 pub fn image_flags(h: DfuHeader) -> Int []
-    todo("dfu-nv.dfuimg.image_flags")
+    h.flags
 
 // Whether the signature slot is meaningful.
 pub fn is_signed(h: DfuHeader) -> Bool []
-    todo("dfu-nv.dfuimg.is_signed")
+    (h.flags & DFU_IMG_SIGNED) != 0
 
 // Whether the payload needs expanding before it can be written.
 pub fn is_compressed(h: DfuHeader) -> Bool []
-    todo("dfu-nv.dfuimg.is_compressed")
+    (h.flags & DFU_IMG_COMPRESSED) != 0
 
 // The `i`-th of the sixty-four header bytes, little-endian throughout.
 //
-// The signature occupies bytes 0 to 63 of nothing: it is written after
-// the fixed fields, at `DFU_SIGNATURE_OFFSET`, and `header_byte`
-// answers 0 there — a caller that has a signature writes it over the
-// slot itself, which is what keeps the signed region computable
-// without a signature in hand.
+// These sixty-four bytes are the fields — the magic, then the numbers.
+// The signature slot is the same sixty-four bytes at
+// `DFU_SIGNATURE_OFFSET`, and the region a signature covers begins
+// where the slot ends, which is what keeps the signed region
+// computable without a signature in hand.
 //
 // ```novo
 // use dfuimg
@@ -186,7 +230,19 @@ pub fn is_compressed(h: DfuHeader) -> Bool []
 //     println("${dfuimg.header_byte(h, 0)}")   // 78, which is 'N'
 // ```
 pub fn header_byte(h: DfuHeader, i: Int) -> Int []
-    todo("dfu-nv.dfuimg.header_byte")
+    match i
+        _ if i < 0             => 0
+        _ if i < 4             => magic_byte(i)
+        _ if i < H_PRODUCT     => word_byte(h.format, i - H_FORMAT)
+        _ if i < H_BOARD       => word_byte(h.product_id, i - H_PRODUCT)
+        _ if i < H_VERSION     => word_byte(h.board_rev, i - H_BOARD)
+        _ if i < H_PAYLOAD_LEN => word_byte(h.version, i - H_VERSION)
+        _ if i < H_PAYLOAD_CRC => word_byte(h.payload_len, i - H_PAYLOAD_LEN)
+        _ if i < H_LOAD        => word_byte(h.payload_crc, i - H_PAYLOAD_CRC)
+        _ if i < H_ENTRY       => word_byte(h.load_address, i - H_LOAD)
+        _ if i < H_FLAGS       => word_byte(h.entry_point, i - H_ENTRY)
+        _ if i < H_FLAGS + 4   => word_byte(h.flags, i - H_FLAGS)
+        _                      => 0
 
 // Decode a header from the sixty-four bytes at `off`.
 //
@@ -195,16 +251,69 @@ pub fn header_byte(h: DfuHeader, i: Int) -> Int []
 // a `Result` payload (E2015).  `check_header` is the refusal beside
 // it, and `header_is_valid` the one-line question.
 pub fn header_decode(buf: [u8], off: Int) -> DfuHeader []
-    todo("dfu-nv.dfuimg.header_decode")
+    if off < 0 or list.len(buf) < off + DFU_HEADER_LEN or not has_magic(buf, off)
+        // A zeroed header has format 0, which is not a version this
+        // build reads — so the sentinel is a value no valid header can
+        // hold and `header_is_valid` refuses it.
+        DfuHeader { format: 0, product_id: 0, board_rev: 0, version: 0, payload_len: 0,
+                    payload_crc: 0, load_address: 0, entry_point: 0, flags: 0 }
+    else
+        DfuHeader { format: word_value(buf, off + H_FORMAT),
+                    product_id: word_value(buf, off + H_PRODUCT),
+                    board_rev: word_value(buf, off + H_BOARD),
+                    version: word_value(buf, off + H_VERSION),
+                    payload_len: word_value(buf, off + H_PAYLOAD_LEN),
+                    payload_crc: word_value(buf, off + H_PAYLOAD_CRC),
+                    load_address: word_value(buf, off + H_LOAD),
+                    entry_point: word_value(buf, off + H_ENTRY),
+                    flags: word_value(buf, off + H_FLAGS) }
 
 // Whether the bytes at `off` begin with this format's magic.
 //
 // The first thing a bootloader asks, before any arithmetic: four
 // known bytes refuses an arbitrary file cheaply.
 pub fn has_magic(buf: [u8], off: Int) -> Bool []
-    todo("dfu-nv.dfuimg.has_magic")
+    if off < 0 or list.len(buf) < off + 4
+        false
+    else
+        wire_byte(buf, off) == magic_byte(0) and wire_byte(buf, off + 1) == magic_byte(1)
+            and wire_byte(buf, off + 2) == magic_byte(2)
+            and wire_byte(buf, off + 3) == magic_byte(3)
 
 // ── Deciding whether to erase ────────────────────────────────────────
+
+// The conditions `can_commit` and `check_header` are both made of.
+//
+// They are four small predicates rather than one list written twice,
+// because the two callers need the same answers in different shapes: a
+// bootloader wants the one-line yes or no and no heap at all, and a
+// host tool wants the refusal with its numbers.  Two transcriptions of
+// the six conditions would be two places for them to drift apart.
+
+// Whether the image is written in a format version this build reads.
+fn format_ok(h: DfuHeader) -> Bool
+    h.format == DFU_FORMAT_VERSION
+
+// Whether the image is for this product.
+fn product_ok(h: DfuHeader, device_product: Int) -> Bool
+    h.product_id == device_product
+
+// Whether the image is for this board.  A revision of 0 means any,
+// which is how a firmware that really is revision-independent says so
+// rather than shipping one image per revision.
+fn board_ok(h: DfuHeader, device_board_rev: Int) -> Bool
+    h.board_rev == 0 or h.board_rev == device_board_rev
+
+// Whether this bootloader can honour what the image declares.
+//
+// The two flags are refused for the same reason: writing a compressed
+// or encrypted payload into the application slot as though it were
+// firmware produces a device that does not boot.  A signed image is
+// refused here because nothing in this package can check a signature —
+// the caller that can checks it first and this list is not the one it
+// calls.
+fn flags_ok(h: DfuHeader) -> Bool
+    (h.flags & (DFU_IMG_COMPRESSED | DFU_IMG_ENCRYPTED)) == 0 and not is_signed(h)
 
 // Whether this image may be written to a device with these
 // identifiers, given the payload's actual length and computed CRC.
@@ -227,7 +336,16 @@ pub fn has_magic(buf: [u8], off: Int) -> Bool []
 // ```
 pub fn can_commit(h: DfuHeader, device_product: Int, device_board_rev: Int, have_len: Int,
                   have_crc: Int) -> Bool []
-    todo("dfu-nv.dfuimg.can_commit")
+    // The whole list as one question, and the reason it is one call:
+    // a bootloader that checks five of the six conditions is a
+    // bootloader that bricks a device on the sixth.
+    //
+    // It answers with the six predicates rather than by asking
+    // `check_header`, because a bootloader asks this from the same
+    // frame it will erase from and a refusal it does not intend to
+    // report is a heap cell it must not build.
+    format_ok(h) and product_ok(h, device_product) and board_ok(h, device_board_rev)
+        and flags_ok(h) and h.payload_len == have_len and h.payload_crc == have_crc
 
 // Why the image may not be written, or nothing.
 //
@@ -236,13 +354,28 @@ pub fn can_commit(h: DfuHeader, device_product: Int, device_board_rev: Int, have
 // where "verification failed" is not.
 pub fn check_header(h: DfuHeader, device_product: Int, device_board_rev: Int, have_len: Int,
                     have_crc: Int) -> ?DfuError []
-    todo("dfu-nv.dfuimg.check_header")
+    // The refusal is a heap cell, which is what the `system` block is
+    // for; this is the path a good image never takes.
+    system
+        if not format_ok(h)
+            return Some(DfuUnknownFormat(h.format, DFU_FORMAT_VERSION))
+        if not product_ok(h, device_product)
+            return Some(DfuWrongProduct(device_product, h.product_id))
+        if not board_ok(h, device_board_rev)
+            return Some(DfuWrongBoard(device_board_rev, h.board_rev))
+        if not flags_ok(h)
+            return Some(DfuUnsupportedFlag(h.flags))
+        if h.payload_len != have_len
+            return Some(DfuLengthMismatch(h.payload_len, have_len))
+        if h.payload_crc != have_crc
+            return Some(DfuChecksumMismatch(h.payload_crc, have_crc))
+        return None
 
 // Whether the header's own fields are self-consistent, with no device
 // to compare against — what a host tool checks on a file before it
 // looks for a device.
 pub fn header_is_valid(h: DfuHeader) -> Bool []
-    todo("dfu-nv.dfuimg.header_is_valid")
+    format_ok(h) and h.payload_len >= 0 and (h.flags & 0x0F) == h.flags
 
 // Whether `candidate` is a newer version than `installed`.
 //
@@ -252,7 +385,7 @@ pub fn header_is_valid(h: DfuHeader) -> Bool []
 // numerically, which is the only scheme that cannot be disagreed
 // about.
 pub fn is_newer(candidate: Int, installed: Int) -> Bool []
-    todo("dfu-nv.dfuimg.is_newer")
+    candidate > installed
 
 // ── The signed region ────────────────────────────────────────────────
 
@@ -265,15 +398,15 @@ pub fn is_newer(candidate: Int, installed: Int) -> Bool []
 //     println("${dfuimg.image_len(dfuimg.header(0, 0, 0, 4096, 0, 0, 0, 0))}")
 // ```
 pub fn image_len(h: DfuHeader) -> Int []
-    todo("dfu-nv.dfuimg.image_len")
+    DFU_HEADER_LEN + h.payload_len
 
 // Where the payload begins inside a whole image: `DFU_HEADER_LEN`.
 pub fn payload_offset() -> Int []
-    todo("dfu-nv.dfuimg.payload_offset")
+    DFU_HEADER_LEN
 
 // Where the signature slot begins inside a whole image.
 pub fn signature_offset() -> Int []
-    todo("dfu-nv.dfuimg.signature_offset")
+    DFU_SIGNATURE_OFFSET
 
 // Whether byte `i` of a whole image is inside the region a signature
 // covers.
@@ -293,11 +426,19 @@ pub fn signature_offset() -> Int []
 //     println("${dfuimg.is_signed_region(64)}")   // true — the payload
 // ```
 pub fn is_signed_region(i: Int) -> Bool []
-    todo("dfu-nv.dfuimg.is_signed_region")
+    i >= DFU_SIGNATURE_LEN
 
 // How many bytes a signature covers for an image with this header.
+//
+// The slot is the whole header, so what a signature covers is the
+// payload and not the payload plus a header: a 4096-byte payload is
+// signed over 4096 bytes.
 pub fn signed_len(h: DfuHeader) -> Int []
-    todo("dfu-nv.dfuimg.signed_len")
+    let covered = image_len(h) - DFU_SIGNATURE_LEN
+    if covered < 0
+        0
+    else
+        covered
 
 // ── Writing one, on a device ─────────────────────────────────────────
 
@@ -335,7 +476,10 @@ pub const DFU_RECV_BAD = 3
 //     println("${dfuimg.received(dfuimg.receive())}")   // 0
 // ```
 pub fn receive() -> DfuReceive []
-    todo("dfu-nv.dfuimg.receive")
+    // The CRC state starts at zero because nothing has been folded in.
+    // A caller computing along with `dfucrc` passes its own state to
+    // the first `advanced`, which is where folding starts.
+    DfuReceive { received: 0, crc_state: 0, status: DFU_RECV_EMPTY }
 
 // The transfer after `len` more bytes whose running CRC state the
 // caller computed.
@@ -345,23 +489,41 @@ pub fn receive() -> DfuReceive []
 // arrive off a UART has the state in a register and nothing to gain
 // from this module holding it.
 pub fn advanced(r: DfuReceive, len: Int, crc_state: Int) -> DfuReceive []
-    todo("dfu-nv.dfuimg.advanced")
+    // A transfer that is already bad stays bad: what arrived cannot be
+    // un-arrived, and the bytes after the fault are not part of the
+    // image either.
+    if receive_status(r) == DFU_RECV_BAD
+        r
+    else if len < 0 or len > DFU_MAX_TRANSFER or received(r) + len < 0
+        DfuReceive { received: received(r) + len, crc_state: crc_state,
+                     status: DFU_RECV_BAD }
+    else if received(r) + len == 0
+        DfuReceive { received: 0, crc_state: crc_state, status: DFU_RECV_EMPTY }
+    else
+        DfuReceive { received: received(r) + len, crc_state: crc_state,
+                     status: DFU_RECV_PARTIAL }
 
 // How many payload bytes have arrived.
 pub fn received(r: DfuReceive) -> Int []
-    todo("dfu-nv.dfuimg.received")
+    r.received
 
 // The running CRC state.
 pub fn crc_state(r: DfuReceive) -> Int []
-    todo("dfu-nv.dfuimg.crc_state")
+    r.crc_state
 
 // The `DFU_RECV_*` status.
 pub fn receive_status(r: DfuReceive) -> Int []
-    todo("dfu-nv.dfuimg.receive_status")
+    r.status
 
 // How many bytes are still expected.
 pub fn remaining(r: DfuReceive, h: DfuHeader) -> Int []
-    todo("dfu-nv.dfuimg.remaining")
+    let left = payload_len(h) - received(r)
+    if left < 0
+        // More arrived than was declared; `advanced` has already said
+        // so and there is nothing left to expect.
+        0
+    else
+        left
 
 // The transfer with its final verdict decided against the header and
 // the finished CRC.
@@ -371,12 +533,25 @@ pub fn remaining(r: DfuReceive, h: DfuHeader) -> Int []
 // applies the final xor, and a transfer that compared the running
 // state against the declared value would never match.
 pub fn finished(r: DfuReceive, h: DfuHeader, final_crc: Int) -> DfuReceive []
-    todo("dfu-nv.dfuimg.finished")
+    if receive_status(r) == DFU_RECV_BAD
+        r
+    else if received(r) != payload_len(h) or final_crc != payload_crc(h)
+        DfuReceive { received: received(r), crc_state: final_crc, status: DFU_RECV_BAD }
+    else
+        DfuReceive { received: received(r), crc_state: final_crc,
+                     status: DFU_RECV_COMPLETE }
 
 // Whether every declared byte arrived and the CRC matched.
 pub fn receive_is_complete(r: DfuReceive) -> Bool []
-    todo("dfu-nv.dfuimg.receive_is_complete")
+    r.status == DFU_RECV_COMPLETE
 
 // Why a transfer cannot be committed, or nothing.
 pub fn check_receive(r: DfuReceive, h: DfuHeader) -> ?DfuError []
-    todo("dfu-nv.dfuimg.check_receive")
+    // The refusal is a heap cell, which is what the `system` block is
+    // for.
+    system
+        if receive_is_complete(r)
+            return None
+        if received(r) != payload_len(h)
+            return Some(DfuLengthMismatch(payload_len(h), received(r)))
+        return Some(DfuChecksumMismatch(payload_crc(h), crc_state(r)))

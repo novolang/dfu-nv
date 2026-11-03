@@ -28,14 +28,11 @@
 // that the claim is about THIS package.  `dfuserial` and `dfuse` are
 // `core` and would build.
 //
-// WHAT THE TIER ACTUALLY CHECKS AT 0.0.1 is narrower than it will be.
-// Every body under `src/` is a `todo()`, so what links today is the
-// SIGNATURES and the types, with no allocator anywhere in the shape.
-// There is no arithmetic in the binary yet, so this probe does not
-// prove a header is parsed without allocating; it proves that nothing
-// in the shape of the surface needs an allocator or a host.  Keeping
-// it green once the bodies land is a named cost of the implementation
-// step.
+// WHAT THE TIER CHECKS.  The probe links the REAL state machine and the
+// real image parser, so what it proves is the claim the manifest makes:
+// that both build into a Cortex-M4 ELF with no allocator, no clock and
+// no host anywhere in the closure — the arithmetic in `dfuimg` and
+// `dfustate` is device code and nothing else.
 
 use dfustate
 use dfuimg
@@ -72,7 +69,7 @@ fn score() -> Int
         n = n + 1
     if dfuimg.header_is_valid(h)
         n = n + 1
-    if dfuimg.is_signed(h) == false
+    if not dfuimg.is_signed(h)
         n = n + 1
     // Byte 0 is the magic's first byte, which is the cheapest possible
     // refusal of an arbitrary file.
@@ -85,25 +82,25 @@ fn score() -> Int
     // and the five ways it can answer no.
     if dfuimg.can_commit(h, PRODUCT, BOARD, IMAGE_LEN, IMAGE_CRC)
         n = n + 1
-    if dfuimg.can_commit(h, 0x1210, BOARD, IMAGE_LEN, IMAGE_CRC) == false
+    if not dfuimg.can_commit(h, 0x1210, BOARD, IMAGE_LEN, IMAGE_CRC)
         n = n + 1
-    if dfuimg.can_commit(h, PRODUCT, 2, IMAGE_LEN, IMAGE_CRC) == false
+    if not dfuimg.can_commit(h, PRODUCT, 2, IMAGE_LEN, IMAGE_CRC)
         n = n + 1
-    if dfuimg.can_commit(h, PRODUCT, BOARD, 4095, IMAGE_CRC) == false
+    if not dfuimg.can_commit(h, PRODUCT, BOARD, 4095, IMAGE_CRC)
         n = n + 1
-    if dfuimg.can_commit(h, PRODUCT, BOARD, IMAGE_LEN, 0) == false
+    if not dfuimg.can_commit(h, PRODUCT, BOARD, IMAGE_LEN, 0)
         n = n + 1
 
     // The signed region is the header without its slot plus the
     // payload, and it is fixed here so two implementations cannot
     // disagree about what was signed.
-    if dfuimg.is_signed_region(0) == false
+    if not dfuimg.is_signed_region(0)
         n = n + 1
     if dfuimg.is_signed_region(dfuimg.DFU_SIGNATURE_LEN)
         n = n + 1
     if dfuimg.is_newer(0x00010300, 0x00010200)
         n = n + 1
-    if dfuimg.is_newer(0x00010100, 0x00010200) == false
+    if not dfuimg.is_newer(0x00010100, 0x00010200)
         n = n + 1
 
     // A partial transfer, as a device tracks one off a wire.
@@ -117,7 +114,7 @@ fn score() -> Int
         n = n + 1
     if dfuimg.receive_status(r) == dfuimg.DFU_RECV_PARTIAL
         n = n + 1
-    if dfuimg.receive_is_complete(r) == false
+    if not dfuimg.receive_is_complete(r)
         n = n + 1
 
     // ── The state machine, which a bootloader runs in a control
@@ -168,15 +165,15 @@ fn score() -> Int
     if dfustate.request_allowed(dfustate.DFU_STATE_ERROR,
                                 dfustate.DFU_REQ_CLRSTATUS)
         n = n + 1
-    if dfustate.request_allowed(dfustate.DFU_STATE_ERROR,
-                                dfustate.DFU_REQ_DNLOAD) == false
+    if not dfustate.request_allowed(dfustate.DFU_STATE_ERROR,
+                                dfustate.DFU_REQ_DNLOAD)
         n = n + 1
 
     // An application is not a bootloader, and a DNLOAD to one is
     // refused.
     if dfustate.is_application(dfustate.DFU_STATE_APP_IDLE)
         n = n + 1
-    if dfustate.is_application(dfustate.DFU_STATE_DFU_IDLE) == false
+    if not dfustate.is_application(dfustate.DFU_STATE_DFU_IDLE)
         n = n + 1
     if dfustate.is_downloading(dfustate.DFU_STATE_DNBUSY)
         n = n + 1
@@ -187,7 +184,7 @@ fn score() -> Int
     // guessing when to reset.
     if dfustate.is_manifest_tolerant(dfustate.DFU_ATTR_MANIFEST_TOLERANT)
         n = n + 1
-    if dfustate.is_manifest_tolerant(dfustate.DFU_ATTR_CAN_DNLOAD) == false
+    if not dfustate.is_manifest_tolerant(dfustate.DFU_ATTR_CAN_DNLOAD)
         n = n + 1
 
     // The block count includes the empty final block, which is the

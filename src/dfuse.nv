@@ -1,7 +1,5 @@
 // dfuse.nv — ST's DfuSe extensions, named.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // WHY A DEVICE NEEDS THEM AT ALL.  Plain DFU 1.1 numbers its blocks in
 // sixteen bits and has no way to say WHERE a block goes: the device
 // decides, and a device with one firmware slot can. A device with
@@ -27,6 +25,8 @@
 // a plain DFU 1.1 device writes them into the firmware as data, which
 // produces a device that flashes successfully and does not boot.
 
+use dfuerr
+
 // ── The version that declares it ─────────────────────────────────────
 
 // bcdDFUVersion for plain DFU 1.1: 0x0110.
@@ -43,7 +43,40 @@ pub const DFUSE_VERSION_DFUSE = 0x011A
 //     println("${dfuse.speaks_dfuse(dfuse.DFUSE_VERSION_DFUSE)}")   // true
 // ```
 pub fn speaks_dfuse(bcd_dfu: Int) -> Bool []
-    todo("dfu-nv.dfuse.speaks_dfuse")
+    bcd_dfu == DFUSE_VERSION_DFUSE
+
+// ── Reading a command's bytes ────────────────────────────────────────
+
+// The `i`-th byte of a little-endian word, low byte first.
+//
+// The same arithmetic `dfuimg` writes for its own header, kept here
+// rather than shared because a module's private helpers are private:
+// neither file reaches the other's, and five lines copied is cheaper
+// than a sixth module whose only job is to hold them.
+fn word_byte(v: Int, i: Int) -> Int
+    (v >>> (i * 8)) & 0xFF
+
+// The byte at `at` of a caller's buffer as an Int.  Every caller checks
+// the buffer's length first, so this one is a cast and nothing else.
+fn wire_byte(buf: [u8], at: Int) -> Int
+    buf[at] as Int
+
+// A little-endian thirty-two-bit field at `off`.
+fn word_value(buf: [u8], off: Int) -> Int
+    wire_byte(buf, off) | (wire_byte(buf, off + 1) << 8) | (wire_byte(buf, off + 2) << 16)
+        | (wire_byte(buf, off + 3) << 24)
+
+// A little-endian sixteen-bit field at `off`.
+fn half_value(buf: [u8], off: Int) -> Int
+    wire_byte(buf, off) | (wire_byte(buf, off + 1) << 8)
+
+// Whether a byte opens a command this module names.  A block 0 whose
+// first byte is none of these is data — which is the mistake a plain
+// DFU 1.1 device makes of DfuSe's commands, and the reason the check is
+// a question with a name.
+fn is_command_byte(b: Int) -> Bool
+    b == DFUSE_CMD_GET_COMMANDS or b == DFUSE_CMD_SET_ADDRESS or b == DFUSE_CMD_ERASE
+        or b == DFUSE_CMD_READ_UNPROTECT
 
 // ── The commands, which ride in block 0 ──────────────────────────────
 
@@ -78,12 +111,20 @@ pub const DFUSE_ERASE_ALL_LEN = 1
 //     println("${dfuse.set_address_byte(0x08000000, 0)}")   // 33, the opcode
 // ```
 pub fn set_address_byte(address: Int, i: Int) -> Int []
-    todo("dfu-nv.dfuse.set_address_byte")
+    match i
+        _ if i < 0                     => 0
+        0                              => DFUSE_CMD_SET_ADDRESS
+        _ if i < DFUSE_SET_ADDRESS_LEN => word_byte(address, i - 1)
+        _                              => 0
 
 // The `i`-th byte of an ERASE command for the page containing
 // `address`.
 pub fn erase_page_byte(address: Int, i: Int) -> Int []
-    todo("dfu-nv.dfuse.erase_page_byte")
+    match i
+        _ if i < 0                    => 0
+        0                             => DFUSE_CMD_ERASE
+        _ if i < DFUSE_ERASE_PAGE_LEN => word_byte(address, i - 1)
+        _                             => 0
 
 // The single byte of a mass-erase ERASE.
 //
@@ -91,16 +132,24 @@ pub fn erase_page_byte(address: Int, i: Int) -> Int []
 // and one byte fewer, and the one place in DfuSe where a length
 // mistake destroys the whole device rather than a page of it.
 pub fn erase_all_byte() -> Int []
-    todo("dfu-nv.dfuse.erase_all_byte")
+    DFUSE_CMD_ERASE
 
 // The command a DNLOAD block 0 carries, or -1 when it is not a
 // command at all.
 pub fn command_of(buf: [u8], off: Int, len: Int) -> Int []
-    todo("dfu-nv.dfuse.command_of")
+    if len < 1 or off < 0 or list.len(buf) < off + len
+        0 - 1
+    else if is_command_byte(wire_byte(buf, off))
+        wire_byte(buf, off)
+    else
+        0 - 1
 
 // The address a SET_ADDRESS_POINTER or page ERASE names.
 pub fn address_of(buf: [u8], off: Int, len: Int) -> Int []
-    todo("dfu-nv.dfuse.address_of")
+    if len < DFUSE_ERASE_PAGE_LEN or off < 0 or list.len(buf) < off + len
+        0 - 1
+    else
+        word_value(buf, off + 1)
 
 // Whether a block-0 command is a mass erase rather than a page erase.
 //
@@ -108,7 +157,7 @@ pub fn address_of(buf: [u8], off: Int, len: Int) -> Int []
 // them, and named as a question so that a host with a page address in
 // hand cannot accidentally send the shorter form.
 pub fn is_mass_erase(buf: [u8], off: Int, len: Int) -> Bool []
-    todo("dfu-nv.dfuse.is_mass_erase")
+    len == DFUSE_ERASE_ALL_LEN and command_of(buf, off, len) == DFUSE_CMD_ERASE
 
 // ── Addressing ───────────────────────────────────────────────────────
 
@@ -127,12 +176,14 @@ pub fn is_mass_erase(buf: [u8], off: Int, len: Int) -> Bool []
 //     println("${dfuse.plain_reach(64)}")   // 4194304
 // ```
 pub fn plain_reach(transfer_size: Int) -> Int []
-    todo("dfu-nv.dfuse.plain_reach")
+    // Sixteen bits of block number, which is the count that wraps
+    // first — the bytes before the pointer are not what runs out.
+    65536 * transfer_size
 
 // Whether an image of this size at this transfer size needs DfuSe's
 // address pointer to be reachable.
 pub fn needs_address_pointer(image_len: Int, transfer_size: Int) -> Bool []
-    todo("dfu-nv.dfuse.needs_address_pointer")
+    image_len > plain_reach(transfer_size)
 
 // The block number a DfuSe DNLOAD uses for the byte at `offset` from
 // the address pointer.
@@ -148,7 +199,7 @@ pub fn needs_address_pointer(image_len: Int, transfer_size: Int) -> Bool []
 //     println("${dfuse.data_block_number(0, 2048)}")   // 2
 // ```
 pub fn data_block_number(offset: Int, transfer_size: Int) -> Int []
-    todo("dfu-nv.dfuse.data_block_number")
+    DFUSE_FIRST_DATA_BLOCK + offset / transfer_size
 
 // The first block number DfuSe uses for data: 2.
 pub const DFUSE_FIRST_DATA_BLOCK = 2
@@ -168,35 +219,79 @@ pub const DFUSE_SUFFIX_LEN = 16
 // backwards from the end: `U`, `F`, `D`.
 pub const DFUSE_SUFFIX_SIGNATURE = 0x444655
 
+// The `k`-th byte of a suffix's signature, which is `U`, `F`, `D` in
+// that order — the three bytes a reader meets when it walks a file
+// backwards from its end.
+fn signature_byte(k: Int) -> Int
+    word_byte(DFUSE_SUFFIX_SIGNATURE, k)
+
+// The three bytes a suffix's signature occupies, read from `end`
+// backwards.
+fn suffix_signature(buf: [u8], end: Int) -> Int
+    wire_byte(buf, end - 8) | (wire_byte(buf, end - 7) << 8) | (wire_byte(buf, end - 6) << 16)
+
+// One little-endian sixteen-bit identifier of a suffix, or -1 when the
+// bytes carry no suffix at all.
+//
+// The one place that decides what "no suffix" means, so the three
+// public readers cannot disagree about it.
+fn suffix_field(buf: [u8], end: Int, at: Int) -> Int
+    if not has_suffix(buf, end)
+        0 - 1
+    else
+        half_value(buf, end - DFUSE_SUFFIX_LEN + at)
+
 // Whether the bytes ending at `end` carry a DFU file suffix.
 //
 // Read from the END of a file, which is the one thing about this
 // format worth stating: the suffix has no header, it is appended, and
 // a reader that looked for it at the front finds firmware.
 pub fn has_suffix(buf: [u8], end: Int) -> Bool []
-    todo("dfu-nv.dfuse.has_suffix")
+    if end < DFUSE_SUFFIX_LEN or list.len(buf) < end
+        false
+    else
+        suffix_signature(buf, end) == DFUSE_SUFFIX_SIGNATURE
+            and wire_byte(buf, end - 5) == DFUSE_SUFFIX_LEN
 
 // The vendor identifier a suffix names, or -1.  0xFFFF means "any
 // vendor", which is not the same as absent.
 pub fn suffix_vendor(buf: [u8], end: Int) -> Int []
-    todo("dfu-nv.dfuse.suffix_vendor")
+    suffix_field(buf, end, 4)
 
 // The product identifier a suffix names, or -1.
 pub fn suffix_product(buf: [u8], end: Int) -> Int []
-    todo("dfu-nv.dfuse.suffix_product")
+    suffix_field(buf, end, 2)
 
 // The device version a suffix names, or -1.
 pub fn suffix_device(buf: [u8], end: Int) -> Int []
-    todo("dfu-nv.dfuse.suffix_device")
+    suffix_field(buf, end, 0)
 
 // Whether a suffix admits a device with these identifiers, 0xFFFF
 // wildcards honoured.
 pub fn suffix_matches(buf: [u8], end: Int, vendor: Int, product: Int) -> Bool []
-    todo("dfu-nv.dfuse.suffix_matches")
+    let file_vendor = suffix_vendor(buf, end)
+    let file_product = suffix_product(buf, end)
+    if file_vendor < 0 or file_product < 0
+        false
+    else if file_vendor == vendor or file_vendor == 0xFFFF
+        file_product == product or file_product == 0xFFFF
+    else
+        false
 
 // Why a file's suffix refuses this device, or nothing.
 pub fn check_suffix(buf: [u8], end: Int, vendor: Int, product: Int) -> ?DfuError []
-    todo("dfu-nv.dfuse.check_suffix")
+    // The refusal is a heap cell, which is what the `system` block is
+    // for; this is the path a good file never takes.
+    system
+        let file_vendor = suffix_vendor(buf, end)
+        if file_vendor < 0
+            return Some(DfuNotAnImage)
+        let file_product = suffix_product(buf, end)
+        if file_product != product and file_product != 0xFFFF
+            return Some(DfuWrongProduct(product, file_product))
+        if file_vendor != vendor and file_vendor != 0xFFFF
+            return Some(DfuWrongProduct(vendor, file_vendor))
+        return None
 
 // The `i`-th byte of a suffix for these identifiers, with the CRC the
 // caller computed over everything before it.
@@ -205,4 +300,13 @@ pub fn check_suffix(buf: [u8], end: Int, vendor: Int, product: Int) -> ?DfuError
 // this package: crc-nv computes it, `dfucrc` is the bridge, and the
 // arithmetic here stays free of a dependency.
 pub fn suffix_byte(vendor: Int, product: Int, device: Int, crc: Int, i: Int) -> Int []
-    todo("dfu-nv.dfuse.suffix_byte")
+    match i
+        _ if i < 0                => 0
+        _ if i < 2                => word_byte(device, i)
+        _ if i < 4                => word_byte(product, i - 2)
+        _ if i < 6                => word_byte(vendor, i - 4)
+        _ if i < 8                => word_byte(DFUSE_VERSION_DFUSE, i - 6)
+        _ if i < 11               => signature_byte(i - 8)
+        _ if i < 12               => DFUSE_SUFFIX_LEN
+        _ if i < DFUSE_SUFFIX_LEN => word_byte(crc, i - 12)
+        _                         => 0

@@ -1,7 +1,5 @@
 // dfuerr.nv — what a firmware update can be wrong about.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // EVERY VARIANT NAMES A NUMBER, and that is not decoration.  A failed
 // firmware update is the least debuggable event a product has: it
 // happens in the field, on a device that may no longer boot, reported
@@ -92,7 +90,7 @@ pub enum DfuError
 // ```
 impl Error for DfuError
     fn message(self) -> Str
-        todo("dfu-nv.dfuerr.DfuError.message")
+        describe(self)
 
 // The same sentence as `message`, as a free function, for a caller
 // that has an error value rather than a `Result` to call `.message()`
@@ -105,7 +103,61 @@ impl Error for DfuError
 //     println(dfuerr.describe(DfuWrongProduct(0x1209, 0x1210)))
 // ```
 pub fn describe(e: DfuError) -> Str []
-    todo("dfu-nv.dfuerr.describe")
+    // A message names the value that decided it, which means building
+    // a sentence; a bootloader keeps that off its narrow path and it
+    // is the console a person reads these words on.
+    system
+        let answer: Str = match e
+            DfuNotAnImage                      =>
+                "the bytes do not begin with this format's magic"
+            DfuUnknownFormat(found, supported) =>
+                "the image is version " + str.from_int(found) + " and this build reads "
+                    + str.from_int(supported)
+            DfuWrongProduct(want, found)       =>
+                "the image is for product " + str.from_int(found) + " and this device is "
+                    + str.from_int(want)
+            DfuWrongBoard(want, found)         =>
+                "the image is for board revision " + str.from_int(found)
+                    + " and this device is " + str.from_int(want)
+            DfuDowngrade(candidate, installed) =>
+                "the image is version " + str.from_int(candidate)
+                    + " and the installed firmware is " + str.from_int(installed)
+            DfuLengthMismatch(want, have)      =>
+                "the header declares " + str.from_int(want) + " payload bytes and "
+                    + str.from_int(have) + " arrived"
+            DfuChecksumMismatch(want, have)    =>
+                "the payload is " + str.from_int(have) + " and the header's CRC-32 is "
+                    + str.from_int(want)
+            DfuUnsupportedFlag(flags)          =>
+                "the image declares flags " + str.from_int(flags)
+                    + " and this bootloader cannot honour them"
+            DfuTooLarge(image_len, capacity)   =>
+                "the image is " + str.from_int(image_len) + " bytes and the slot holds "
+                    + str.from_int(capacity)
+            DfuBadState(state, request)        =>
+                "request " + str.from_int(request) + " is not allowed in state "
+                    + str.from_int(state)
+            DfuDeviceReported(status, state)   =>
+                "the device reported status " + str.from_int(status) + " in state "
+                    + str.from_int(state)
+            DfuTimedOut(ms)                    =>
+                "the device did not answer inside " + str.from_int(ms) + " ms"
+            DfuPollTooLong(want_ms, limit_ms)  =>
+                "the device asked to be polled for " + str.from_int(want_ms)
+                    + " ms and the caller waits " + str.from_int(limit_ms)
+            DfuBadFrame(at)                    =>
+                "the frame does not decode at byte " + str.from_int(at)
+            DfuUnexpectedResponse(want, found) =>
+                "the device answered request " + str.from_int(found) + " where "
+                    + str.from_int(want) + " was sent"
+            DfuObjectTooLarge(len, capacity)   =>
+                "an object of " + str.from_int(len) + " bytes does not fit the "
+                    + str.from_int(capacity) + "-byte staging buffer"
+            DfuSignatureMissing                =>
+                "the image says it is signed and the signature slot is empty"
+            DfuSourceUnreadable(detail)        =>
+                "the firmware file could not be read: " + detail
+        return answer
 
 // Whether the fault was found BEFORE anything was erased.
 //
@@ -122,7 +174,27 @@ pub fn describe(e: DfuError) -> Str []
 //     println("${dfuerr.is_pre_erase(DfuWrongProduct(1, 2))}")   // true
 // ```
 pub fn is_pre_erase(e: DfuError) -> Bool []
-    todo("dfu-nv.dfuerr.is_pre_erase")
+    match e
+        DfuNotAnImage           =>
+            true
+        DfuUnknownFormat(_, _)  =>
+            true
+        DfuWrongProduct(_, _)   =>
+            true
+        DfuWrongBoard(_, _)     =>
+            true
+        DfuDowngrade(_, _)      =>
+            true
+        DfuLengthMismatch(_, _) =>
+            true
+        DfuUnsupportedFlag(_)   =>
+            true
+        DfuTooLarge(_, _)       =>
+            true
+        DfuSignatureMissing     =>
+            true
+        _                       =>
+            false
 
 // Whether running the same update again could succeed — a corrupt
 // transfer, a timeout — as against an image this device will refuse
@@ -135,4 +207,16 @@ pub fn is_pre_erase(e: DfuError) -> Bool []
 //     println("${dfuerr.is_retryable(DfuChecksumMismatch(1, 2))}")   // true
 // ```
 pub fn is_retryable(e: DfuError) -> Bool []
-    todo("dfu-nv.dfuerr.is_retryable")
+    match e
+        DfuChecksumMismatch(_, _)   =>
+            true
+        DfuTimedOut(_)              =>
+            true
+        DfuBadFrame(_)              =>
+            true
+        DfuUnexpectedResponse(_, _) =>
+            true
+        DfuDeviceReported(_, _)     =>
+            true
+        _                           =>
+            false

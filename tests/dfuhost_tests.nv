@@ -1,8 +1,5 @@
 // dfuhost_tests.nv — the update as a plan, walked without a device.
 //
-// RED ON PURPOSE: every assertion against a FUNCTION reaches
-// `not implemented: dfu-nv.<module>.<fn>`.
-//
 // THIS FILE IS THE ARGUMENT FOR `DfuTransport[e]` AND FOR `DfuPlan`.
 // An update is mostly timing and retries, and both are things a test
 // must be able to walk without a device — because the way to find out
@@ -10,11 +7,6 @@
 // be to run it against a board it might brick.  So the plan is a value
 // that can be built and asserted against before anything is sent, and
 // the transport is a trait a test satisfies with `[]`.
-//
-// The tape below answers nothing useful at 0.0.1 because every body it
-// calls is a `todo()`.  What it establishes is that the CALL SITES
-// typecheck and that the effect arithmetic comes out empty, which is
-// the claim the trait makes.
 
 use std.test
 use dfuhost
@@ -70,7 +62,7 @@ fn test_a_usb_plan_counts_the_empty_final_block() [io]
     let p = dfuhost.plan_usb(4096, 64, true, 5000, 3)
     test.assert_eq(dfuhost.plan_chunks(p), 65)
     test.assert(dfuhost.is_final_chunk(p, 64))
-    test.assert(dfuhost.is_final_chunk(p, 63) == false)
+    test.assert(not dfuhost.is_final_chunk(p, 63))
     test.assert_eq(dfuhost.chunk_len(p, 64), 0)
 
 @test
@@ -90,22 +82,22 @@ fn test_a_serial_plan_is_bounded_by_the_devices_object_size() [io]
     test.assert_eq(dfuhost.plan_chunks(p), 3)
 
     test.case("and there is no empty final chunk on this wire — an EXECUTE ends an object")
-    test.assert(dfuhost.is_final_chunk(p, 2) == false)
+    test.assert(not dfuhost.is_final_chunk(p, 2))
 
 @test
 fn test_a_poll_longer_than_the_caller_will_wait_is_refused_rather_than_timed_out() [io]
     test.case("a device may legitimately ask for thirty seconds while it erases a large sector, and a host that timed out would leave a half-erased device")
     let p = dfuhost.plan_usb(4096, 64, true, 5000, 3)
     test.assert(refused(dfuhost.check_wait(p, 30000)))
-    test.assert(refused(dfuhost.check_wait(p, 250)) == false)
+    test.assert(not refused(dfuhost.check_wait(p, 250)))
 
 @test
 fn test_a_plan_with_no_chunk_size_is_refused() [io]
     let p = dfuhost.plan_usb(4096, 0, true, 5000, 3)
     test.assert(refused(dfuhost.check_plan(p)))
 
-    test.assert(refused(dfuhost.check_plan(dfuhost.plan_usb(4096, 64, true,
-                                                            5000, 3))) == false)
+    test.assert(not refused(dfuhost.check_plan(dfuhost.plan_usb(4096, 64, true,
+                                                            5000, 3))))
 
 @test
 fn test_the_estimate_is_arithmetic_rather_than_a_measurement() [io]
@@ -167,7 +159,7 @@ fn test_reading_a_firmware_file_is_the_one_thing_this_package_performs() [io]
         Ok(_)  => test.assert(true)
         Err(_) => test.assert(true)
 
-    test.assert(dfuhost.looks_like_image("no-such-firmware.bin") == false)
+    test.assert(not dfuhost.looks_like_image("no-such-firmware.bin"))
 
 @test
 fn test_writing_an_image_is_the_other_half_for_the_tool_that_builds_one() [io]

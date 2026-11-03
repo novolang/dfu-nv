@@ -1,7 +1,5 @@
 // dfustate.nv — the USB DFU 1.1 state machine.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // `DfuStep` IS THE LOAD-BEARING INTERFACE OF THIS PACKAGE, and the
 // field that makes it so is `poll_timeout_ms`.
 //
@@ -37,6 +35,14 @@
 // requests and the status codes are `Int` discriminants with named
 // constants as the vocabulary, and `state_name`, `request_name` and
 // `status_name` turn one back into words.
+
+use dfuerr
+
+// The byte at `at` of a caller's buffer as an Int.  Every reader below
+// that walks a received reply goes through it, so a decoded field is
+// one expression rather than a cast at each site.
+fn wire_byte(buf: [u8], at: Int) -> Int
+    buf[at] as Int
 
 // ── The ten states (DFU 1.1 table 6.1) ───────────────────────────────
 
@@ -176,27 +182,28 @@ pub const DFU_STATUS_LEN = 6
 //     println("${dfustate.poll_timeout_ms(s)}")   // 100
 // ```
 pub fn status(status: Int, poll_timeout_ms: Int, state: Int, string_index: Int) -> DfuStatus []
-    todo("dfu-nv.dfustate.status")
+    DfuStatus { status: status, poll_timeout_ms: poll_timeout_ms, state: state,
+                string_index: string_index }
 
 // bStatus.
 pub fn status_code(s: DfuStatus) -> Int []
-    todo("dfu-nv.dfustate.status_code")
+    s.status
 
 // bwPollTimeout, in milliseconds.
 pub fn poll_timeout_ms(s: DfuStatus) -> Int []
-    todo("dfu-nv.dfustate.poll_timeout_ms")
+    s.poll_timeout_ms
 
 // bState.
 pub fn status_state(s: DfuStatus) -> Int []
-    todo("dfu-nv.dfustate.status_state")
+    s.state
 
 // iString.
 pub fn status_string_index(s: DfuStatus) -> Int []
-    todo("dfu-nv.dfustate.status_string_index")
+    s.string_index
 
 // Whether the status reports no error.
 pub fn status_is_ok(s: DfuStatus) -> Bool []
-    todo("dfu-nv.dfustate.status_is_ok")
+    s.status == DFU_STATUS_OK
 
 // The `i`-th of the six wire bytes: status, then the poll timeout as
 // three little-endian bytes, then the state and the string index.
@@ -209,19 +216,55 @@ pub fn status_is_ok(s: DfuStatus) -> Bool []
 //     println("${dfustate.status_byte(s, 1)}")   // 100
 // ```
 pub fn status_byte(s: DfuStatus, i: Int) -> Int []
-    todo("dfu-nv.dfustate.status_byte")
+    match i
+        0 => s.status & 0xFF
+        1 => s.poll_timeout_ms & 0xFF
+        2 => (s.poll_timeout_ms >>> 8) & 0xFF
+        3 => (s.poll_timeout_ms >>> 16) & 0xFF
+        4 => s.state & 0xFF
+        5 => s.string_index & 0xFF
+        _ =>
+            // Past the sixth byte a reply has no byte to answer.  Zero is
+            // what `usbctl.setup_byte` answers there too, and a caller
+            // that asks for more than the six the specification defines
+            // has already made the mistake this hides.
+            0
 
 // Decode a status reply from the six bytes at `off`.
 //
-// Answers a zeroed status when fewer than six bytes are available,
-// because a `@value` struct cannot be a `Result` payload (E2015);
-// `check_status` is the refusal beside it.
+// Answers a status whose code and state are both -1 when fewer than
+// six bytes are available, because a `@value` struct cannot be a
+// `Result` payload (E2015) and a reply that decoded to nothing has to
+// be distinguishable from one a device sent; `check_status` is the
+// refusal beside it, and -1 is a value no device can report.
 pub fn status_decode(buf: [u8], off: Int) -> DfuStatus []
-    todo("dfu-nv.dfustate.status_decode")
+    if off < 0 or list.len(buf) < off + DFU_STATUS_LEN
+        status(0 - 1, 0, 0 - 1, 0)
+    else
+        status(wire_byte(buf, off),
+               wire_byte(buf, off + 1) | (wire_byte(buf, off + 2) << 8)
+                   | (wire_byte(buf, off + 3) << 16),
+               wire_byte(buf, off + 4),
+               wire_byte(buf, off + 5))
 
 // Why a status reply cannot be acted on, or nothing.
+//
+// Everything a device reports is inside a range the specification
+// tabulates, and a code outside it is a device speaking a vocabulary
+// this host does not have.  A reply that never arrived carries two -1s
+// and lands here too, because there is nothing else to say about it.
 pub fn check_status(s: DfuStatus) -> ?DfuError []
-    todo("dfu-nv.dfustate.check_status")
+    // The refusal is a heap cell, which is what the `system` block is
+    // for; a device answering GETSTATUS from an interrupt does not
+    // reach this line.
+    system
+        if s.status < 0 or s.status > DFU_STATUS_ERR_STALLEDPKT
+            return Some(DfuDeviceReported(s.status, s.state))
+        if s.state < 0 or s.state > DFU_STATE_ERROR
+            return Some(DfuDeviceReported(s.status, s.state))
+        if s.poll_timeout_ms < 0 or s.poll_timeout_ms > 0xFFFFFF
+            return Some(DfuDeviceReported(s.status, s.state))
+        return None
 
 // ── The step ─────────────────────────────────────────────────────────
 
@@ -236,14 +279,19 @@ pub @value
 struct DfuStep
     // One of the `DFU_ACT_*` codes.
     action: Int
-    // The state the device is in after this request.
+    // The state the device is in after this request — or, when the
+    // request was refused, the state it was sent in, since a refused
+    // step moves nothing and the device's own reaction to it is the
+    // stall `status` reports.
     next_state: Int
     // The status the device would now report.
     status: Int
     // How many milliseconds the caller must wait before its next
     // request.  0 means carry on.
     wait_ms: Int
-    // How many bytes the request carries or expects.
+    // How many bytes the request carries or expects — or, when the
+    // request was refused, the request code itself, which is the only
+    // number `step_fault` has to name it by.
     len: Int
 
 // Nothing to do.
@@ -275,7 +323,23 @@ pub const DFU_ACT_REFUSED = 8
 //     println("${dfustate.DFU_STATE_DFU_IDLE}")   // 2
 // ```
 pub fn initial_state() -> Int []
-    todo("dfu-nv.dfustate.initial_state")
+    DFU_STATE_DFU_IDLE
+
+// A step's five fields, named once so the table below reads as a
+// table.
+fn answer(action: Int, next_state: Int, status: Int, wait_ms: Int, len: Int) -> DfuStep
+    DfuStep { action: action, next_state: next_state, status: status, wait_ms: wait_ms,
+              len: len }
+
+// What a caller owes after a GETSTATUS that asked for no wait: the
+// state the device names is the state it is in, and the request that
+// follows from it is this.
+fn carry_action(state: Int) -> Int
+    match state
+        DFU_STATE_DNLOAD_SYNC | DFU_STATE_DNBUSY | DFU_STATE_DNLOAD_IDLE => DFU_ACT_SEND_BLOCK
+        DFU_STATE_UPLOAD_IDLE                                            => DFU_ACT_READ_BLOCK
+        DFU_STATE_ERROR                                                  => DFU_ACT_CLEAR_ERROR
+        _                                                                => DFU_ACT_NONE
 
 // What `request` does to a device in `state`.
 //
@@ -294,19 +358,82 @@ pub fn initial_state() -> Int []
 //     println("${dfustate.step_next_state(st)}")   // 3, DNLOAD_SYNC
 // ```
 pub fn step(state: Int, request: Int, len: Int, reported: DfuStatus) -> DfuStep []
-    todo("dfu-nv.dfustate.step")
+    let code = status_code(reported)
+    match request
+        _ if not request_allowed(state, request) =>
+            // A refused request moves nothing, so `next_state` is where
+            // the request was sent and `len` is the request code —
+            // `step_fault` is what turns the pair back into a refusal.
+            // What the device itself does about it is the stall `status`
+            // now reports.
+            answer(DFU_ACT_REFUSED, state, DFU_STATUS_ERR_STALLEDPKT, 0, request)
+        DFU_REQ_GETSTATE                         =>
+            // GETSTATE answers the state and changes nothing, which is
+            // the whole difference between it and GETSTATUS: a host that
+            // polls a download with this one waits forever.
+            answer(DFU_ACT_NONE, state, code, 0, 0)
+        DFU_REQ_GETSTATUS                        =>
+            if poll_timeout_ms(reported) > 0
+                // The device is erasing or programming and this is the
+                // number the caller waits.  A host that writes early gets
+                // a stall at best and a half-written page at worst.
+                answer(DFU_ACT_WAIT, status_state(reported), code,
+                       poll_timeout_ms(reported), 0)
+            else if status_state(reported) == DFU_STATE_MANIFEST_WAIT_RESET
+                answer(DFU_ACT_RESET, DFU_STATE_MANIFEST_WAIT_RESET, code, 0, 0)
+            else if state == DFU_STATE_MANIFEST_SYNC
+                // The GETSTATUS that begins manifestation: from here the
+                // device is committing the image whether it is
+                // manifest-tolerant or not.
+                answer(DFU_ACT_MANIFEST, DFU_STATE_MANIFEST, code, 0, 0)
+            else if state == DFU_STATE_MANIFEST
+                answer(DFU_ACT_RESET, DFU_STATE_MANIFEST_WAIT_RESET, code, 0, 0)
+            else
+                answer(carry_action(state), status_state(reported), code, 0, 0)
+        DFU_REQ_DNLOAD                           =>
+            if len > 0
+                answer(DFU_ACT_POLL_STATUS, DFU_STATE_DNLOAD_SYNC, code, 0, len)
+            else
+                // The empty block.  Without it the device sits in
+                // DNLOAD_IDLE forever and the host reports success.
+                answer(DFU_ACT_POLL_STATUS, DFU_STATE_MANIFEST_SYNC, code, 0, 0)
+        DFU_REQ_UPLOAD                           =>
+            if len > 0
+                answer(DFU_ACT_READ_BLOCK, DFU_STATE_UPLOAD_IDLE, code, 0, len)
+            else
+                answer(DFU_ACT_NONE, DFU_STATE_DFU_IDLE, code, 0, 0)
+        DFU_REQ_CLRSTATUS                        => answer(DFU_ACT_CLEAR_ERROR, DFU_STATE_DFU_IDLE, DFU_STATUS_OK, 0, 0)
+        DFU_REQ_DETACH                           =>
+            if state == DFU_STATE_APP_IDLE
+                answer(DFU_ACT_RESET, DFU_STATE_APP_DETACH, code, 0, 0)
+            else
+                // In application-detach the device is already waiting for
+                // the reset; anywhere else it is a bootloader, which has
+                // nothing to leave and stays where it is.
+                answer(DFU_ACT_RESET, state, code, 0, 0)
+        DFU_REQ_ABORT                            => answer(DFU_ACT_NONE, DFU_STATE_DFU_IDLE, DFU_STATUS_OK, 0, 0)
+        _                                        =>
+            // A chain of `else if` needs a tail for the type, and this one
+            // cannot be reached by it: `request_allowed` above admits only
+            // the seven requests, and every one of them has an arm of its
+            // own.  It answers as the refusal it is rather than with a
+            // state that would read as a transition.
+            //
+            // cov: skip — the tail the type requires, unreachable while the
+            // table above admits exactly the seven requests handled above.
+            answer(DFU_ACT_REFUSED, state, DFU_STATUS_ERR_STALLEDPKT, 0, request)
 
 // The action code.
 pub fn step_action(st: DfuStep) -> Int []
-    todo("dfu-nv.dfustate.step_action")
+    st.action
 
 // The state after this request.
 pub fn step_next_state(st: DfuStep) -> Int []
-    todo("dfu-nv.dfustate.step_next_state")
+    st.next_state
 
 // The status the device would now report.
 pub fn step_status(st: DfuStep) -> Int []
-    todo("dfu-nv.dfustate.step_status")
+    st.status
 
 // How many milliseconds to wait before the next request.
 //
@@ -324,15 +451,23 @@ pub fn step_status(st: DfuStep) -> Int []
 //     println("${dfustate.step_wait_ms(st)}")   // 250
 // ```
 pub fn step_wait_ms(st: DfuStep) -> Int []
-    todo("dfu-nv.dfustate.step_wait_ms")
+    st.wait_ms
 
 // How many bytes the action moves.
 pub fn step_len(st: DfuStep) -> Int []
-    todo("dfu-nv.dfustate.step_len")
+    st.len
 
 // Why the request was refused, or nothing.
+//
+// The pair a refusal is named by is in the step: the state it was sent
+// in, and the request code that `len` carries for exactly this call.
 pub fn step_fault(st: DfuStep) -> ?DfuError []
-    todo("dfu-nv.dfustate.step_fault")
+    // The refusal is a heap cell, which is what the `system` block is
+    // for.
+    system
+        if st.action != DFU_ACT_REFUSED
+            return None
+        return Some(DfuBadState(st.next_state, st.len))
 
 // ── Questions about a state ──────────────────────────────────────────
 
@@ -350,20 +485,55 @@ pub fn step_fault(st: DfuStep) -> ?DfuError []
 //     println("${dfustate.request_allowed(dfustate.DFU_STATE_ERROR, dfustate.DFU_REQ_DNLOAD)}")
 // ```
 pub fn request_allowed(state: Int, request: Int) -> Bool []
-    todo("dfu-nv.dfustate.request_allowed")
+    match state
+        _ if request == DFU_REQ_GETSTATE or request == DFU_REQ_GETSTATUS =>
+            // The two that only ask, and are valid in every state the
+            // specification defines — including the error state, which is
+            // how a host learns what went wrong.
+            true
+        DFU_STATE_ERROR                                                  =>
+            // CLRSTATUS is the only way out of the error state, and a
+            // host that sends anything else gets a stall it cannot
+            // explain.
+            request == DFU_REQ_CLRSTATUS
+        DFU_STATE_DFU_IDLE                                               =>
+            request == DFU_REQ_DNLOAD or request == DFU_REQ_UPLOAD
+                or request == DFU_REQ_DETACH or request == DFU_REQ_ABORT
+        DFU_STATE_DNLOAD_IDLE                                            =>
+            request == DFU_REQ_DNLOAD or request == DFU_REQ_UPLOAD
+                or request == DFU_REQ_DETACH or request == DFU_REQ_ABORT
+        DFU_STATE_UPLOAD_IDLE                                            =>
+            request == DFU_REQ_UPLOAD or request == DFU_REQ_DETACH or request == DFU_REQ_ABORT
+        DFU_STATE_DNLOAD_SYNC | DFU_STATE_DNBUSY                         =>
+            // The device owes a GETSTATUS before anything else, so the
+            // only request it takes is the one that abandons the
+            // transfer.
+            request == DFU_REQ_ABORT
+        DFU_STATE_MANIFEST_SYNC                                          => request == DFU_REQ_ABORT
+        DFU_STATE_APP_IDLE | DFU_STATE_APP_DETACH                        =>
+            // An application-mode device answers DFU_DETACH and nothing
+            // else, which is why a DNLOAD to one is a stall the host has
+            // to explain by looking at the interface's protocol byte.
+            request == DFU_REQ_DETACH
+        _                                                                =>
+            // Manifestation and the wait for a reset: nothing but the
+            // two questions at the top of this function.
+            false
 
 // Whether the device is in the error state.
 pub fn is_error_state(state: Int) -> Bool []
-    todo("dfu-nv.dfustate.is_error_state")
+    state == DFU_STATE_ERROR
 
 // Whether a download is in progress.
 pub fn is_downloading(state: Int) -> Bool []
-    todo("dfu-nv.dfustate.is_downloading")
+    state == DFU_STATE_DNLOAD_SYNC or state == DFU_STATE_DNBUSY
+        or state == DFU_STATE_DNLOAD_IDLE
 
 // Whether the device is committing an update, during which it may be
 // unable to answer anything.
 pub fn is_manifesting(state: Int) -> Bool []
-    todo("dfu-nv.dfustate.is_manifesting")
+    state == DFU_STATE_MANIFEST_SYNC or state == DFU_STATE_MANIFEST
+        or state == DFU_STATE_MANIFEST_WAIT_RESET
 
 // Whether the device is running its application rather than a
 // bootloader.
@@ -372,7 +542,7 @@ pub fn is_manifesting(state: Int) -> Bool []
 // application-mode device is refused, and the way in is DETACH
 // followed by a bus reset.
 pub fn is_application(state: Int) -> Bool []
-    todo("dfu-nv.dfustate.is_application")
+    state == DFU_STATE_APP_IDLE or state == DFU_STATE_APP_DETACH
 
 // Whether a device with these `bmAttributes` can tell the host when
 // manifestation has finished.
@@ -381,7 +551,7 @@ pub fn is_application(state: Int) -> Bool []
 // last block and the host has to reset the bus on a timer, which is
 // the one place in DFU where a host is guessing.
 pub fn is_manifest_tolerant(attributes: Int) -> Bool []
-    todo("dfu-nv.dfustate.is_manifest_tolerant")
+    (attributes & DFU_ATTR_MANIFEST_TOLERANT) != 0
 
 // How many blocks of `block_size` bytes an image of `image_len` bytes
 // takes, the final zero-length block included.
@@ -393,7 +563,13 @@ pub fn is_manifest_tolerant(attributes: Int) -> Bool []
 //     println("${dfustate.block_count(4096, 1024)}")   // 5
 // ```
 pub fn block_count(image_len: Int, block_size: Int) -> Int []
-    todo("dfu-nv.dfustate.block_count")
+    // A block size of zero is no block size: a caller that has one has
+    // not read the functional descriptor yet, and the one block it
+    // gets here is the empty final one.
+    if block_size <= 0
+        1
+    else
+        (image_len + block_size - 1) / block_size + 1
 
 // The `wValue` a DNLOAD or UPLOAD for block `n` carries.
 //
@@ -402,22 +578,59 @@ pub fn block_count(image_len: Int, block_size: Int) -> Int []
 // with more flash than that needs DfuSe's address pointer.  `dfuse` is
 // the module for it.
 pub fn block_number(n: Int) -> Int []
-    todo("dfu-nv.dfustate.block_number")
+    n & 0xFFFF
 
 // The largest image a plain DFU 1.1 transfer can carry at this block
 // size, before the block number wraps.
 pub fn max_image_len(block_size: Int) -> Int []
-    todo("dfu-nv.dfustate.max_image_len")
+    65536 * block_size
 
 // A state code in words, for a log.
 pub fn state_name(state: Int) -> Str []
-    todo("dfu-nv.dfustate.state_name")
+    match state
+        DFU_STATE_APP_IDLE            => "appIDLE"
+        DFU_STATE_APP_DETACH          => "appDETACH"
+        DFU_STATE_DFU_IDLE            => "dfuIDLE"
+        DFU_STATE_DNLOAD_SYNC         => "dfuDNLOAD-SYNC"
+        DFU_STATE_DNBUSY              => "dfuDNBUSY"
+        DFU_STATE_DNLOAD_IDLE         => "dfuDNLOAD-IDLE"
+        DFU_STATE_MANIFEST_SYNC       => "dfuMANIFEST-SYNC"
+        DFU_STATE_MANIFEST            => "dfuMANIFEST"
+        DFU_STATE_MANIFEST_WAIT_RESET => "dfuMANIFEST-WAIT-RESET"
+        DFU_STATE_UPLOAD_IDLE         => "dfuUPLOAD-IDLE"
+        DFU_STATE_ERROR               => "dfuERROR"
+        _                             => "unknown"
 
 // A request code in words.
 pub fn request_name(request: Int) -> Str []
-    todo("dfu-nv.dfustate.request_name")
+    match request
+        DFU_REQ_DETACH    => "DFU_DETACH"
+        DFU_REQ_DNLOAD    => "DFU_DNLOAD"
+        DFU_REQ_UPLOAD    => "DFU_UPLOAD"
+        DFU_REQ_GETSTATUS => "DFU_GETSTATUS"
+        DFU_REQ_CLRSTATUS => "DFU_CLRSTATUS"
+        DFU_REQ_GETSTATE  => "DFU_GETSTATE"
+        DFU_REQ_ABORT     => "DFU_ABORT"
+        _                 => "unknown"
 
 // A status code in words — DFU 1.1's own sentences, so a device that
 // says `errVERIFY` and a host that reports it agree.
 pub fn status_name(status: Int) -> Str []
-    todo("dfu-nv.dfustate.status_name")
+    match status
+        DFU_STATUS_OK               => "OK"
+        DFU_STATUS_ERR_TARGET       => "errTARGET"
+        DFU_STATUS_ERR_FILE         => "errFILE"
+        DFU_STATUS_ERR_WRITE        => "errWRITE"
+        DFU_STATUS_ERR_ERASE        => "errERASE"
+        DFU_STATUS_ERR_CHECK_ERASED => "errCHECK_ERASED"
+        DFU_STATUS_ERR_PROG         => "errPROG"
+        DFU_STATUS_ERR_VERIFY       => "errVERIFY"
+        DFU_STATUS_ERR_ADDRESS      => "errADDRESS"
+        DFU_STATUS_ERR_NOTDONE      => "errNOTDONE"
+        DFU_STATUS_ERR_FIRMWARE     => "errFIRMWARE"
+        DFU_STATUS_ERR_VENDOR       => "errVENDOR"
+        DFU_STATUS_ERR_USBR         => "errUSBR"
+        DFU_STATUS_ERR_POR          => "errPOR"
+        DFU_STATUS_ERR_UNKNOWN      => "errUNKNOWN"
+        DFU_STATUS_ERR_STALLEDPKT   => "errSTALLEDPKT"
+        _                           => "unknown"

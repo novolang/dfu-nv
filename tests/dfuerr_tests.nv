@@ -1,9 +1,6 @@
 // dfuerr_tests.nv — the refusals, and the two questions a caller asks
 // about one.
 //
-// RED ON PURPOSE: every assertion against a FUNCTION reaches
-// `not implemented: dfu-nv.dfuerr.<fn>`.
-//
 // THE ASSERTIONS ARE ABOUT WHAT A FAILED UPDATE COSTS.  A refusal
 // found before the erase leaves a device running its old firmware and
 // is safe to report and forget; one found after leaves a half-written
@@ -54,8 +51,8 @@ fn test_a_refusal_before_the_erase_leaves_the_device_running() [io]
     test.assert(dfuerr.is_pre_erase(DfuTooLarge(8192, 4096)))
 
     test.case("and one found during a write does not")
-    test.assert(dfuerr.is_pre_erase(DfuDeviceReported(7, 10)) == false)
-    test.assert(dfuerr.is_pre_erase(DfuTimedOut(5000)) == false)
+    test.assert(not dfuerr.is_pre_erase(DfuDeviceReported(7, 10)))
+    test.assert(not dfuerr.is_pre_erase(DfuTimedOut(5000)))
 
 @test
 fn test_a_corrupt_transfer_is_worth_retrying_and_a_wrong_image_is_not() [io]
@@ -63,16 +60,16 @@ fn test_a_corrupt_transfer_is_worth_retrying_and_a_wrong_image_is_not() [io]
     test.assert(dfuerr.is_retryable(DfuChecksumMismatch(1, 2)))
     test.assert(dfuerr.is_retryable(DfuTimedOut(5000)))
     test.assert(dfuerr.is_retryable(DfuBadFrame(12)))
-    test.assert(dfuerr.is_retryable(DfuWrongProduct(1, 2)) == false)
-    test.assert(dfuerr.is_retryable(DfuNotAnImage) == false)
-    test.assert(dfuerr.is_retryable(DfuDowngrade(1, 2)) == false)
+    test.assert(not dfuerr.is_retryable(DfuWrongProduct(1, 2)))
+    test.assert(not dfuerr.is_retryable(DfuNotAnImage))
+    test.assert(not dfuerr.is_retryable(DfuDowngrade(1, 2)))
 
 @test
 fn test_a_poll_too_long_means_wait_longer_and_not_the_device_is_broken() [io]
     test.case("worth its own variant because the answer is a configuration change rather than a repair")
     test.assert(str.contains(dfuerr.describe(DfuPollTooLong(30000, 5000)),
                              "30000"))
-    test.assert(dfuerr.is_retryable(DfuPollTooLong(30000, 5000)) == false)
+    test.assert(not dfuerr.is_retryable(DfuPollTooLong(30000, 5000)))
 
 @test
 fn test_the_error_trait_and_the_free_function_agree() [io]

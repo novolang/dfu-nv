@@ -1,10 +1,9 @@
 // dfuhost.nv — the updater: one driver, either transport.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // THE ONE MODULE IN THIS PACKAGE THAT PERFORMS, and the manifest names
-// it in `host_modules` for that reason.  Its row is `[io]` and it
-// covers exactly one thing: reading the firmware file.  The transfers
+// it in `host_modules` for that reason.  Its row is `[fs]` and nothing
+// else: reading an image in and writing one out are the two things
+// this package touches a file for.  The transfers
 // themselves are the caller's transport, declared where that transport
 // is — `DfuTransport[e]` below — so a host tool over USB is charged
 // what usb-nv's backend costs and one over a serial port is charged
@@ -30,7 +29,11 @@
 // do not overlap and neither replaces the other — a board on a desk
 // takes `novo flash`, and a board in a product takes this.
 
+use dfucrc
+use dfuerr
 use dfuimg
+use dfustate
+use dfuserial
 
 // ── The transport ────────────────────────────────────────────────────
 
@@ -113,42 +116,87 @@ pub const DFU_WIRE_SERIAL = 1
 //     let p = dfuhost.plan_usb(4096, 64, true, 5000, 3)
 //     println("${dfuhost.plan_chunks(p)}")   // 65
 // ```
-pub fn plan_usb(image_len: Int, transfer_size: Int, manifest_tolerant: Bool, max_wait_ms: Int,
-                retries: Int) -> DfuPlan []
-    todo("dfu-nv.dfuhost.plan_usb")
+pub @tier(app)
+fn plan_usb(image_len: Int, transfer_size: Int, manifest_tolerant: Bool, max_wait_ms: Int,
+            retries: Int) -> DfuPlan []
+    // The zero-length final DNLOAD is counted here rather than at the
+    // call site: it is part of the transfer, not an optional extra.  A
+    // device that never receives it sits in `dfuDNLOAD_IDLE` holding a
+    // complete image it will not manifest, and every layer above
+    // reports success.
+    let blocks = if image_len <= 0 or transfer_size <= 0
+        0
+    else
+        (image_len + transfer_size - 1) / transfer_size
+    DfuPlan { wire: DFU_WIRE_USB, image_len: image_len, chunk: transfer_size,
+              chunks: blocks + 1, max_wait_ms: max_wait_ms, retries: retries,
+              manifest_tolerant: manifest_tolerant }
 
 // Build a plan for a serial device from its SELECT and MTU answers.
-pub fn plan_serial(image_len: Int, max_object: Int, mtu: Int, max_wait_ms: Int,
-                   retries: Int) -> DfuPlan []
-    todo("dfu-nv.dfuhost.plan_serial")
+pub @tier(app)
+fn plan_serial(image_len: Int, max_object: Int, mtu: Int, max_wait_ms: Int,
+               retries: Int) -> DfuPlan []
+    // The frame budget is the transport's: `dfuserial` splits an object
+    // across as many frames as it takes, and the plan never sees one.
+    // The one thing a plan has to know about the MTU is that a device
+    // whose frames carry no payload byte cannot be told to do anything,
+    // and a zero chunk is how a plan that cannot be run says so —
+    // `check_plan` is what refuses it.
+    let chunk = if dfuserial.payload_per_frame(mtu) <= 0
+        0
+    else
+        max_object
+    // One chunk per object and no empty final one: an EXECUTE ends an
+    // object on this wire, and there is no block of nothing to send.
+    let objects = if image_len <= 0 or chunk <= 0
+        0
+    else
+        (image_len + chunk - 1) / chunk
+    // `manifest_tolerant` holds for the same reason the empty final
+    // object does not exist here: the protocol answers every request, so
+    // the device's own last answer is the signal and no timer is needed
+    // to guess when the image has landed.
+    DfuPlan { wire: DFU_WIRE_SERIAL, image_len: image_len, chunk: chunk,
+              chunks: objects, max_wait_ms: max_wait_ms, retries: retries,
+              manifest_tolerant: true }
 
 // Which wire.
-pub fn plan_wire(p: DfuPlan) -> Int []
-    todo("dfu-nv.dfuhost.plan_wire")
+pub @tier(app)
+fn plan_wire(p: DfuPlan) -> Int []
+    p.wire
 
 // How many bytes of firmware.
-pub fn plan_image_len(p: DfuPlan) -> Int []
-    todo("dfu-nv.dfuhost.plan_image_len")
+pub @tier(app)
+fn plan_image_len(p: DfuPlan) -> Int []
+    p.image_len
 
 // How many bytes per chunk.
-pub fn plan_chunk(p: DfuPlan) -> Int []
-    todo("dfu-nv.dfuhost.plan_chunk")
+pub @tier(app)
+fn plan_chunk(p: DfuPlan) -> Int []
+    p.chunk
 
 // How many chunks.
-pub fn plan_chunks(p: DfuPlan) -> Int []
-    todo("dfu-nv.dfuhost.plan_chunks")
+pub @tier(app)
+fn plan_chunks(p: DfuPlan) -> Int []
+    p.chunks
 
 // The longest poll the caller will honour.
-pub fn plan_max_wait_ms(p: DfuPlan) -> Int []
-    todo("dfu-nv.dfuhost.plan_max_wait_ms")
+pub @tier(app)
+fn plan_max_wait_ms(p: DfuPlan) -> Int []
+    p.max_wait_ms
 
 // How many retries a failed chunk gets.
-pub fn plan_retries(p: DfuPlan) -> Int []
-    todo("dfu-nv.dfuhost.plan_retries")
+pub @tier(app)
+fn plan_retries(p: DfuPlan) -> Int []
+    p.retries
 
 // Where in the image chunk `n` begins.
-pub fn chunk_offset(p: DfuPlan, n: Int) -> Int []
-    todo("dfu-nv.dfuhost.chunk_offset")
+pub @tier(app)
+fn chunk_offset(p: DfuPlan, n: Int) -> Int []
+    // An index into the image, not into the wire: the device's own
+    // addressing is in blocks or objects, and a caller that needs the
+    // byte its chunk begins at is the one that wants this.
+    n * p.chunk
 
 // How many bytes chunk `n` carries — the last one is short, and on USB
 // the one after it is empty.
@@ -160,8 +208,19 @@ pub fn chunk_offset(p: DfuPlan, n: Int) -> Int []
 //     let p = dfuhost.plan_usb(100, 64, true, 5000, 3)
 //     println("${dfuhost.chunk_len(p, 1)}")   // 36
 // ```
-pub fn chunk_len(p: DfuPlan, n: Int) -> Int []
-    todo("dfu-nv.dfuhost.chunk_len")
+pub @tier(app)
+fn chunk_len(p: DfuPlan, n: Int) -> Int []
+    // The empty final block is the one chunk whose length is not a
+    // slice of the image, and an index past the end is the same answer:
+    // the caller has nothing to send.
+    if n < 0 or is_final_chunk(p, n)
+        0
+    else if n * p.chunk >= p.image_len
+        0
+    else if p.image_len - n * p.chunk > p.chunk
+        p.chunk
+    else
+        p.image_len - n * p.chunk
 
 // Whether chunk `n` is the zero-length one that ends a USB download.
 //
@@ -169,8 +228,11 @@ pub fn chunk_len(p: DfuPlan, n: Int) -> Int []
 // block is the single most forgotten part of DFU: without it the
 // device sits in `dfuDNLOAD_IDLE` forever and the host reports
 // success.
-pub fn is_final_chunk(p: DfuPlan, n: Int) -> Bool []
-    todo("dfu-nv.dfuhost.is_final_chunk")
+pub @tier(app)
+fn is_final_chunk(p: DfuPlan, n: Int) -> Bool []
+    // Only the USB wire has it.  On the serial wire the last object is a
+    // real one whose EXECUTE ends the download.
+    p.wire == DFU_WIRE_USB and n == p.chunks - 1
 
 // How long the whole update will take at best, in milliseconds, given
 // a per-chunk round trip and the device's typical poll timeout.
@@ -178,8 +240,14 @@ pub fn is_final_chunk(p: DfuPlan, n: Int) -> Bool []
 // An estimate a progress bar needs and a user asks for.  It is
 // arithmetic rather than measurement — the plan knows the chunk count
 // — which is also why it is honest about being a floor.
-pub fn estimated_ms(p: DfuPlan, round_trip_ms: Int, poll_ms: Int) -> Int []
-    todo("dfu-nv.dfuhost.estimated_ms")
+pub @tier(app)
+fn estimated_ms(p: DfuPlan, round_trip_ms: Int, poll_ms: Int) -> Int []
+    // Both terms for every chunk: the round trip that carries it and the
+    // poll timeout the device answers with.  An estimate and not a
+    // measurement — a device that erases before it writes spends longer
+    // on some chunks than on others — and the floor a progress bar can
+    // start from.
+    p.chunks * (round_trip_ms + poll_ms)
 
 // Why a poll timeout the device asked for cannot be honoured, or
 // nothing.
@@ -187,30 +255,78 @@ pub fn estimated_ms(p: DfuPlan, round_trip_ms: Int, poll_ms: Int) -> Int []
 // A device may legitimately ask for thirty seconds while it erases a
 // large sector, and a host with a five-second patience has to say so
 // rather than time out and leave a half-erased device.
-pub fn check_wait(p: DfuPlan, want_ms: Int) -> ?DfuError []
-    todo("dfu-nv.dfuhost.check_wait")
+pub @tier(app)
+fn check_wait(p: DfuPlan, want_ms: Int) -> ?DfuError []
+    // A device that asks for longer than the caller will wait is not
+    // broken: the answer is more patience, not a reset, and the refusal
+    // names the two numbers that disagree.
+    if want_ms > p.max_wait_ms
+        Some(DfuPollTooLong(want_ms, p.max_wait_ms))
+    else
+        None
 
 // Why a plan cannot be run, or nothing.
-pub fn check_plan(p: DfuPlan) -> ?DfuError []
-    todo("dfu-nv.dfuhost.check_plan")
+pub @tier(app)
+fn check_plan(p: DfuPlan) -> ?DfuError []
+    // A plan whose chunk is zero cannot be run, and there is nothing to
+    // report but the two numbers that say so: the image is `image_len`
+    // bytes and the block it would be sent in holds `chunk`.  Every
+    // other field is the caller's policy rather than a figure that can
+    // be wrong.
+    if p.chunk <= 0
+        Some(DfuObjectTooLarge(p.image_len, p.chunk))
+    else
+        None
 
 // ── Driving it ───────────────────────────────────────────────────────
+// Whether a request that answers nothing was acknowledged.
+//
+// CLRSTATUS, DETACH and ABORT are commands rather than questions: the
+// device's answer is the control transfer's own status, so a successful
+// exchange carries no payload and a `Result` is all there is to look
+// at.  One place, so the three callers cannot disagree about what an
+// unreported failure is.
+@tier(app)
+fn acknowledged(result: Result<Bytes, DfuError>) -> ?DfuError
+    match result
+        Ok(_)  => None
+        Err(e) => Some(e)
 
 // Send one chunk over the transport and take the device's status.
 //
 // `[e]` — the cost is the transport's.  `at` is the chunk index and
 // `data` is the caller's slice of the firmware.
-pub fn send_chunk<T: DfuTransport[e]>(t: T, p: DfuPlan, at: Int,
-                                      data: Bytes) -> Result<Bytes, DfuError> [e]
-    todo("dfu-nv.dfuhost.send_chunk")
+pub @tier(app)
+fn send_chunk<T: DfuTransport[e]>(t: T, p: DfuPlan, at: Int,
+                                  data: Bytes) -> Result<Bytes, DfuError> [e]
+    // What a block may carry is the plan's `chunk`, which is the
+    // device's own `wTransferSize`.  A longer buffer is a caller that
+    // sliced its image wrong, and sent anyway the extra bytes land past
+    // the staging buffer the device declared — a write over whatever
+    // follows it, on a device with no allocator to fail safely in.
+    //
+    // The block number rides in the value field, which is what makes a
+    // retry land on the block the device is expecting rather than on
+    // whatever it happens to hold.
+    if bytes.len(data) > chunk_len(p, at)
+        Err(DfuObjectTooLarge(bytes.len(data), chunk_len(p, at)))
+    else
+        t.dfu_exchange(dfustate.DFU_REQ_DNLOAD, at, data, 0)
 
 // Ask the device for its status.
-pub fn poll_status<T: DfuTransport[e]>(t: T) -> Result<Bytes, DfuError> [e]
-    todo("dfu-nv.dfuhost.poll_status")
+pub @tier(app)
+fn poll_status<T: DfuTransport[e]>(t: T) -> Result<Bytes, DfuError> [e]
+    // Six bytes: the status, the three-byte poll timeout, the state and
+    // the string index — the whole of what the device knows, so a caller
+    // that wants one field can decode it without a second request.
+    t.dfu_exchange(dfustate.DFU_REQ_GETSTATUS, 0, bytes.zeros(0), dfustate.DFU_STATUS_LEN)
 
 // Clear the device's error state, which is the only way out of it.
-pub fn clear_error<T: DfuTransport[e]>(t: T) -> ?DfuError [e]
-    todo("dfu-nv.dfuhost.clear_error")
+pub @tier(app)
+fn clear_error<T: DfuTransport[e]>(t: T) -> ?DfuError [e]
+    // The only way out of the error state: a device in it admits
+    // CLRSTATUS and refuses everything else.
+    acknowledged(t.dfu_exchange(dfustate.DFU_REQ_CLRSTATUS, 0, bytes.zeros(0), 0))
 
 // Ask an application-mode device to detach and become a bootloader.
 //
@@ -218,52 +334,127 @@ pub fn clear_error<T: DfuTransport[e]>(t: T) -> ?DfuError [e]
 // different USB device — often with a different product identifier,
 // which is why a host that does not expect two enumerations loses
 // track of it.
-pub fn detach<T: DfuTransport[e]>(t: T, timeout_ms: Int) -> ?DfuError [e]
-    todo("dfu-nv.dfuhost.detach")
+pub @tier(app)
+fn detach<T: DfuTransport[e]>(t: T, timeout_ms: Int) -> ?DfuError [e]
+    // The timeout is the device's own, out of its functional descriptor:
+    // the value field is where the request carries it, and a device
+    // asked to wait longer than it can says so by stalling.
+    acknowledged(t.dfu_exchange(dfustate.DFU_REQ_DETACH, timeout_ms, bytes.zeros(0), 0))
 
 // Abort whatever is in progress and return the device to idle.
-pub fn abort<T: DfuTransport[e]>(t: T) -> ?DfuError [e]
-    todo("dfu-nv.dfuhost.abort")
+pub @tier(app)
+fn abort<T: DfuTransport[e]>(t: T) -> ?DfuError [e]
+    acknowledged(t.dfu_exchange(dfustate.DFU_REQ_ABORT, 0, bytes.zeros(0), 0))
 
 // Read a block back from the device.
-pub fn upload_chunk<T: DfuTransport[e]>(t: T, p: DfuPlan, at: Int) -> Result<Bytes, DfuError> [e]
-    todo("dfu-nv.dfuhost.upload_chunk")
+pub @tier(app)
+fn upload_chunk<T: DfuTransport[e]>(t: T, p: DfuPlan, at: Int) -> Result<Bytes, DfuError> [e]
+    // `expect` is the plan's chunk: the device answers with the block it
+    // holds, and a block of another size is a plan built from another
+    // device's number.
+    t.dfu_exchange(dfustate.DFU_REQ_UPLOAD, at, bytes.zeros(0), p.chunk)
 
 // ── Reading the firmware ─────────────────────────────────────────────
 
 // Read a firmware file and answer its bytes.
 //
-// `[io]` — the one thing this package performs, and the reason this
-// module is named in `host_modules`.
+// `[fs]` — the file is the one thing this module performs an
+// operation on, and the reason the manifest names it in
+// `host_modules`.
 //
 // ```novo
 // use dfuhost
 //
-// fn main() [io]
+// fn main() [io, fs]
 //     match dfuhost.read_image("firmware.bin")
 //         Ok(_)  => println("read")
 //         Err(e) => println(e.message())
 // ```
-pub fn read_image(path: Str) -> Result<Bytes, DfuError> [io]
-    todo("dfu-nv.dfuhost.read_image")
+pub @tier(app)
+fn read_image(path: Str) -> Result<Bytes, DfuError> [fs]
+    match fs.read_bytes(path)
+        Some(b) => Ok(b)
+        None    => Err(DfuSourceUnreadable(path))
 
 // Read a firmware file and decode the header at its front.
 //
 // Answers a zeroed header when the file does not begin with this
 // format's magic; `dfuimg.header_is_valid` is the question and
 // `dfuimg.check_header` the refusal.
-pub fn read_header(path: Str) -> Result<Bytes, DfuError> [io]
-    todo("dfu-nv.dfuhost.read_header")
+pub @tier(app)
+fn read_header(path: Str) -> Result<Bytes, DfuError> [fs]
+    // The front of the file, and a file too short to hold a header
+    // answers the zeroed bytes `dfuimg.header_decode` turns into a
+    // zeroed header — the same answer a file that does not begin with
+    // the magic gets, so a caller has one question to ask of both.
+    match fs.open_read(path)
+        None     =>
+            Err(DfuSourceUnreadable(path))
+        Some(fd) =>
+            let front = fs.read_at(fd, 0, dfuimg.DFU_HEADER_LEN)
+            fs.close(fd)
+            match front
+                Some(b) => Ok(bytes.from_byte_list(b))
+                None    => Ok(bytes.zeros(dfuimg.DFU_HEADER_LEN))
 
 // Write a firmware file with this package's header in front of it.
 //
 // The other half, for the tool that BUILDS an image: the header is
 // assembled, the CRC computed through `dfucrc`, and the signature slot
 // left for the caller to fill.
-pub fn write_image(path: Str, h: DfuHeader, payload: Bytes) -> ?DfuError [io]
-    todo("dfu-nv.dfuhost.write_image")
+pub @tier(app)
+fn write_image(path: Str, h: DfuHeader, payload: Bytes) -> ?DfuError [fs]
+    // The header is remade from the caller's rather than written as
+    // handed in: the two fields that describe THIS payload — its length
+    // and its CRC — are computed here, because a header that disagrees
+    // with the bytes behind it is an image no device will commit.
+    //
+    // One file-side refusal covers the whole of it.  `DfuSourceUnreadable`
+    // is the only variant in this package's vocabulary for a file that
+    // will not open, will not write or will not flush; the detail it
+    // carries is the path.
+    let head = dfuimg.header(dfuimg.product_id(h), dfuimg.board_rev(h),
+                             dfuimg.image_version(h), bytes.len(payload),
+                             dfucrc.crc32(payload), dfuimg.load_address(h),
+                             dfuimg.entry_point(h), dfuimg.image_flags(h))
+    // A counted loop and not `list.map`: `head` is a `@value` struct, and a
+    // lambda cannot capture one (SPEC section 14.5).
+    var head_bytes: [Int] = []
+    var at = 0
+    while at < dfuimg.DFU_HEADER_LEN
+        head_bytes = list.push(head_bytes, dfuimg.header_byte(head, at))
+        at = at + 1
+    match fs.open_write(path)
+        None     =>
+            Some(DfuSourceUnreadable(path))
+        Some(fd) =>
+            // Header and payload in one write, so a failure cannot leave
+            // a header without the bytes it declares.
+            let image = bytes.concat([bytes.from_byte_list(head_bytes), payload])
+            match fs.write_at(fd, 0, bytes.to_byte_list(image))
+                Some(_) =>
+                    fs.close(fd)
+                    Some(DfuSourceUnreadable(path))
+                None    =>
+                    if not fs.fsync(fd)
+                        fs.close(fd)
+                        Some(DfuSourceUnreadable(path))
+                    else
+                        fs.close(fd)
+                        None
 
 // Whether a file looks like an image this package can read, without
 // reading the whole of it.
-pub fn looks_like_image(path: Str) -> Bool [io]
-    todo("dfu-nv.dfuhost.looks_like_image")
+pub @tier(app)
+fn looks_like_image(path: Str) -> Bool [fs]
+    // The front of the file and nothing else: this is the question a tool
+    // asks of every file in a directory, and reading a whole image to
+    // answer it would read the image twice.
+    match fs.open_read(path)
+        None     => false
+        Some(fd) =>
+            let front = fs.read_at(fd, 0, dfuimg.DFU_HEADER_LEN)
+            fs.close(fd)
+            match front
+                Some(b) => dfuimg.header_is_valid(dfuimg.header_decode(list.map(b, x => x as u8), 0))
+                None    => false

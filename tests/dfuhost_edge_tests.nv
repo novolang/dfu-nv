@@ -1,0 +1,197 @@
+// dfuhost_edge_tests.nv — the file side, and a device that goes quiet.
+//
+// The shipped suite walks the plan against a tape that answers every
+// request instantly, which is the update that goes right.  This one
+// walks the two things that tape cannot reach: the requests that answer
+// nothing, where a failure is the control transfer's own status and
+// there is no payload to inspect; and a real file, where reading and
+// writing an image is the one thing this module performs.
+//
+// The file paths are the box's: `/tmp` for a file that behaves, and the
+// two device files that behave as an unwritable file and an unflushed
+// one.
+
+use std.test
+use dfuhost
+use dfuimg
+use dfucrc
+use dfuerr
+
+// The sentence a refusal prints, or the word for no refusal at all.
+fn why(e: ?DfuError) -> Str
+    match e
+        Some(err) => dfuerr.describe(err)
+        None      => "none"
+
+// A transport over nothing at all.
+//
+// Every method declares `[]`, so every `dfuhost` call through it is
+// `[]` too — the trait's whole point, and the shape the shipped suite
+// uses.
+struct DfuTape
+    open: Bool
+
+impl DfuTransport[] for DfuTape
+    fn dfu_exchange(self, request: Int, value: Int, data: Bytes,
+                    expect: Int) -> Result<Bytes, DfuError> []
+        Ok(bytes.clone(data))
+
+    fn dfu_reset(self) -> ?DfuError []
+        None
+
+    fn dfu_is_open(self) -> Bool
+        self.open
+
+// A device that has gone quiet mid-update: every exchange times out and
+// every reset goes unanswered.  What `acknowledged` exists for — the
+// three requests that answer nothing have no payload to inspect, so the
+// result itself is the whole report.
+struct DfuSilent
+    tries: Int
+
+impl DfuTransport[] for DfuSilent
+    fn dfu_exchange(self, request: Int, value: Int, data: Bytes,
+                    expect: Int) -> Result<Bytes, DfuError> []
+        Err(DfuTimedOut(5000))
+
+    fn dfu_reset(self) -> ?DfuError []
+        Some(DfuTimedOut(5000))
+
+    fn dfu_is_open(self) -> Bool
+        false
+
+fn tape() -> DfuTape
+    DfuTape { open: true }
+
+fn silent() -> DfuSilent
+    DfuSilent { tries: 0 }
+
+// A four-byte file that begins with this format's magic and is too
+// short to hold its header.  A truncation, which is a thing that
+// happens to firmware files in transit.
+fn short_file(path: Str) -> Bool [fs]
+    match fs.open_write(path)
+        None     => false
+        Some(fd) =>
+            let w = fs.write_at(fd, 0, [0x4E, 0x56, 0x46, 0x57])
+            fs.close(fd)
+            match w
+                Some(_) => false
+                None    => true
+
+// ── The plan ─────────────────────────────────────────────────────────
+
+@test
+fn test_a_serial_plan_with_no_room_for_a_payload_says_so() [io]
+    test.case("a device whose frames carry no payload byte cannot be told to do anything, and a zero chunk is how the plan says it")
+    let p = dfuhost.plan_serial(4096, 64, 4, 5000, 3)
+    test.assert_eq(dfuhost.plan_wire(p), dfuhost.DFU_WIRE_SERIAL)
+    test.assert_eq(dfuhost.plan_image_len(p), 4096)
+    test.assert_eq(dfuhost.plan_chunk(p), 0)
+    test.assert_eq(dfuhost.plan_chunks(p), 0)
+    test.assert_eq(dfuhost.plan_max_wait_ms(p), 5000)
+    test.assert_eq(dfuhost.plan_retries(p), 3)
+    test.assert_eq(why(dfuhost.check_plan(p)),
+                   "an object of 4096 bytes does not fit the 0-byte staging buffer")
+
+@test
+fn test_a_chunk_index_past_the_image_has_nothing_to_send() [io]
+    test.case("and the index past the end answers the same as the empty final block, so a loop that runs one block too far sends nothing rather than the bytes that follow the image")
+    let p = dfuhost.plan_usb(4096, 64, true, 5000, 3)
+    test.assert_eq(dfuhost.chunk_len(p, 63), 64)
+    test.assert_eq(dfuhost.chunk_len(p, 64), 0)
+    test.assert_eq(dfuhost.chunk_len(p, 70), 0)
+
+    test.case("and a chunk's length is never negative, however odd the number the device answered SELECT with")
+    let nonsense = dfuhost.plan_serial(0, 0 - 5, 64, 5000, 3)
+    test.assert_eq(dfuhost.chunk_len(nonsense, 0), 0)
+
+@test
+fn test_a_block_longer_than_the_staging_buffer_is_refused_before_it_is_sent() [io]
+    test.case("a longer buffer is a caller that sliced its image wrong, and sent anyway the extra bytes land past the device's own buffer")
+    let p = dfuhost.plan_usb(4096, 64, true, 5000, 3)
+    match dfuhost.send_chunk(tape(), p, 0, bytes.zeros(65))
+        Ok(_)  => test.assert_eq("a block that overruns the buffer", "refused")
+        Err(e) => test.assert_eq(why(Some(e)),
+                                 "an object of 65 bytes does not fit the 64-byte staging buffer")
+
+    test.case("and a block that fits is handed to the transport as it is")
+    match dfuhost.send_chunk(tape(), p, 0, bytes.zeros(64))
+        Ok(b)  => test.assert_eq(bytes.len(b), 64)
+        Err(e) => test.assert_eq(why(Some(e)), "the tape answers with what it was given")
+
+// ── The three requests that answer nothing ───────────────────────────
+
+@test
+fn test_a_device_that_stops_answering_has_its_timeout_reported() [io]
+    test.case("CLRSTATUS, DETACH and ABORT are commands rather than questions: one place decides what an unreported failure is, so the three cannot disagree")
+    let dead = silent()
+    test.assert_eq(why(dfuhost.clear_error(dead)), "the device did not answer inside 5000 ms")
+    test.assert_eq(why(dfuhost.detach(dead, 1000)), "the device did not answer inside 5000 ms")
+    test.assert_eq(why(dfuhost.abort(dead)), "the device did not answer inside 5000 ms")
+
+    test.case("and a device that answers reports none of them")
+    test.assert_eq(why(dfuhost.clear_error(tape())), "none")
+    test.assert_eq(why(dfuhost.detach(tape(), 1000)), "none")
+    test.assert_eq(why(dfuhost.abort(tape())), "none")
+
+// ── The file ─────────────────────────────────────────────────────────
+
+@test
+fn test_a_written_image_reads_back_with_a_header_that_agrees_with_it() [io, fs]
+    let file = "/tmp/dfu-nv-edge-image.bin"
+    let payload = bytes.from_str("dfu-nv")
+    test.case("the header written is remade from the payload, so its length and its CRC-32 are this file's and not whatever the caller passed in")
+    let handed_in = dfuimg.header(0x1209, 1, 0x00010200, 0, 0, 0x00027000, 0x00027100, 0)
+    test.assert_eq(why(dfuhost.write_image(file, handed_in, payload)), "none")
+
+    match dfuhost.read_image(file)
+        Ok(b)  =>
+            test.assert_eq(bytes.len(b), dfuimg.DFU_HEADER_LEN + 6)
+            let back = dfuimg.header_decode(bytes.to_byte_list(b), 0)
+            test.assert(dfuimg.header_is_valid(back))
+            test.assert_eq(dfuimg.image_version(back), 0x00010200)
+            test.assert_eq(dfuimg.payload_len(back), 6)
+            test.assert_eq(dfuimg.payload_crc(back), dfucrc.crc32(payload))
+            test.assert_eq(dfuimg.load_address(back), 0x00027000)
+        Err(e) =>
+            test.assert_eq(why(Some(e)), "the file that was just written could not be read")
+
+    test.case("and the header alone comes off the front of the file, which is what a host reads before it reads the payload")
+    match dfuhost.read_header(file)
+        Ok(b)  =>
+            test.assert_eq(bytes.len(b), dfuimg.DFU_HEADER_LEN)
+            let front = dfuimg.header_decode(bytes.to_byte_list(b), 0)
+            test.assert(dfuimg.header_is_valid(front))
+            test.assert_eq(dfuimg.payload_len(front), 6)
+        Err(e) =>
+            test.assert_eq(why(Some(e)), "the file that was just written could not be read")
+
+    test.case("and the front of it is a header this package reads, which is the question a tool asks of every file in a directory")
+    test.assert(dfuhost.looks_like_image(file))
+
+@test
+fn test_a_file_too_short_for_a_header_is_not_an_image() [io, fs]
+    let file = "/tmp/dfu-nv-edge-short.bin"
+    test.assert(short_file(file))
+
+    test.case("a short read is not a zero-filled one: the header answered here is zeroed, so a caller has one question to ask of a truncated file and of a file that begins with something else")
+    match dfuhost.read_header(file)
+        Ok(b)  =>
+            test.assert_eq(bytes.len(b), dfuimg.DFU_HEADER_LEN)
+            test.assert(not dfuimg.header_is_valid(dfuimg.header_decode(bytes.to_byte_list(b), 0)))
+        Err(e) =>
+            test.assert_eq(why(Some(e)), "a file too short to read is not a read failure")
+    test.assert(not dfuhost.looks_like_image(file))
+
+@test
+fn test_a_file_that_will_not_take_the_bytes_reports_the_path_it_was_given() [io, fs]
+    test.case("the one file-side refusal covers opening, writing and flushing alike, and the detail it carries is the path — so the three arms cannot disagree about which file failed")
+    let h = dfuimg.header(0x1209, 1, 1, 0, 0, 0, 0, 0)
+    let payload = bytes.from_str("dfu-nv")
+    test.assert_eq(why(dfuhost.write_image("/dev/full", h, payload)),
+                   "the firmware file could not be read: /dev/full")
+
+    test.case("and a write that lands but does not report a flush is the same refusal: on this kernel /dev/null discards it, and an unflushed image is one a device may not find after a power cut")
+    test.assert_eq(why(dfuhost.write_image("/dev/null", h, payload)),
+                   "the firmware file could not be read: /dev/null")

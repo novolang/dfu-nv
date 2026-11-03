@@ -1,8 +1,6 @@
 // dfuusb.nv — DFU as a USB interface: the descriptors and the six
 // class requests.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // THIS MODULE IS THE MAPPING AND NOTHING ELSE.  The state machine is
 // `dfustate`'s and the serial bootloader drives the same one; what is
 // here is how a DFU request arrives over USB — as a class request on
@@ -26,7 +24,53 @@
 // talking to sends DNLOAD to an application and gets a stall it cannot
 // explain.
 
+use dfuerr
+use dfuse
 use dfustate
+use usbctl
+use usbdesc
+
+// ── The bytes, and the one direction table ───────────────────────────
+
+// How long a host waits for a device to come back after DETACH, beyond
+// the device's own timeout: long enough for the bus reset and for the
+// device that comes back to enumerate.
+//
+// The specification states neither the reset nor the enumeration
+// allowance, which is why every implementation has to pick one and why
+// it is a named number here rather than a bare sleep in a host loop.
+const DFU_REENUMERATE_MS = 1000
+
+// The `i`-th byte of a little-endian word, low byte first.
+//
+// The same arithmetic `dfuimg`, `dfuse` and `dfuserial` write for their
+// own fields, kept here for the reason they keep theirs: a module's
+// private helpers are private.
+fn word_byte(v: Int, i: Int) -> Int
+    (v >>> (i * 8)) & 0xFF
+
+// The byte at `at` of a caller's buffer as an Int.  Every caller checks
+// the buffer's length first, so this one is a cast and nothing else.
+fn wire_byte(buf: [u8], at: Int) -> Int
+    buf[at] as Int
+
+// A little-endian sixteen-bit field at `off`.
+fn half_value(buf: [u8], off: Int) -> Int
+    wire_byte(buf, off) | (wire_byte(buf, off + 1) << 8)
+
+// The direction a DFU request travels in.
+//
+// Three requests are answered: GETSTATUS and GETSTATE report the
+// device's own state, and UPLOAD reads firmware back out of it.  A
+// request in the other direction is refused by a device that only
+// accepts the direction the specification gives it, and a host that
+// picked the wrong one gets a stall it cannot explain.
+fn request_type_for(request: Int) -> Int
+    if request == DFU_REQ_GETSTATUS or request == DFU_REQ_GETSTATE
+            or request == DFU_REQ_UPLOAD
+        DFU_REQ_TYPE_IN
+    else
+        DFU_REQ_TYPE_OUT
 
 // ── The class numbers ────────────────────────────────────────────────
 
@@ -74,27 +118,32 @@ struct DfuFunctional
 // ```
 pub fn functional(attributes: Int, detach_timeout_ms: Int, transfer_size: Int,
                   bcd_dfu: Int) -> DfuFunctional []
-    todo("dfu-nv.dfuusb.functional")
+    DfuFunctional { attributes: attributes, detach_timeout_ms: detach_timeout_ms,
+                    transfer_size: transfer_size, bcd_dfu: bcd_dfu }
 
 // The attribute bits.
 pub fn functional_attributes(f: DfuFunctional) -> Int []
-    todo("dfu-nv.dfuusb.functional_attributes")
+    f.attributes
 
 // wDetachTimeOut.
 pub fn detach_timeout_ms(f: DfuFunctional) -> Int []
-    todo("dfu-nv.dfuusb.detach_timeout_ms")
+    f.detach_timeout_ms
 
 // wTransferSize.
 pub fn transfer_size(f: DfuFunctional) -> Int []
-    todo("dfu-nv.dfuusb.transfer_size")
+    f.transfer_size
 
 // bcdDFUVersion.
 pub fn bcd_dfu(f: DfuFunctional) -> Int []
-    todo("dfu-nv.dfuusb.bcd_dfu")
+    f.bcd_dfu
 
 // Whether the device declares the DfuSe extensions.
 pub fn is_dfuse(f: DfuFunctional) -> Bool []
-    todo("dfu-nv.dfuusb.is_dfuse")
+    // 0x011A is the one bcdDFUVersion that means the extensions are
+    // there.  A device that answers plain DFU 1.1 to a DfuSe command
+    // takes the command's bytes as firmware, which is why the check
+    // happens before the first command rather than after it.
+    f.bcd_dfu == dfuse.DFUSE_VERSION_DFUSE
 
 // The `i`-th of the nine wire bytes.
 //
@@ -106,11 +155,30 @@ pub fn is_dfuse(f: DfuFunctional) -> Bool []
 //     println("${dfuusb.functional_byte(f, 1)}")   // 33, the descriptor type
 // ```
 pub fn functional_byte(f: DfuFunctional, i: Int) -> Int []
-    todo("dfu-nv.dfuusb.functional_byte")
+    // Nine bytes, in the order the specification's table gives them:
+    // length, type, attributes, the detach timeout, the transfer size,
+    // and the version.
+    match i
+        _ if i < 0                  => 0
+        0                           => DFU_FUNCTIONAL_LEN
+        1                           => DFU_FUNCTIONAL_DESC
+        2                           => f.attributes
+        _ if i < 5                  => word_byte(f.detach_timeout_ms, i - 3)
+        _ if i < 7                  => word_byte(f.transfer_size, i - 5)
+        _ if i < DFU_FUNCTIONAL_LEN => word_byte(f.bcd_dfu, i - 7)
+        _                           => 0
 
 // Decode a functional descriptor from the nine bytes at `off`.
 pub fn functional_decode(buf: [u8], off: Int) -> DfuFunctional []
-    todo("dfu-nv.dfuusb.functional_decode")
+    // A short buffer is not a descriptor: the zeroed one it answers
+    // carries a transfer size of 0, which `check_functional` refuses
+    // against any buffer at all.
+    let n = list.len(buf) - off
+    if off < 0 or n < DFU_FUNCTIONAL_LEN
+        functional(0, 0, 0, 0)
+    else
+        functional(wire_byte(buf, off + 2), half_value(buf, off + 3),
+                   half_value(buf, off + 5), half_value(buf, off + 7))
 
 // Why a functional descriptor would not work, or nothing, against a
 // device whose staging buffer holds `buffer_len` bytes.
@@ -119,7 +187,13 @@ pub fn functional_decode(buf: [u8], off: Int) -> DfuFunctional []
 // is a promise the device cannot keep, the host believes it, and the
 // overrun happens on the first block.
 pub fn check_functional(f: DfuFunctional, buffer_len: Int) -> ?DfuError []
-    todo("dfu-nv.dfuusb.check_functional")
+    // The refusal is a heap cell, which is what the `system` block is
+    // for.  A descriptor read out of the configuration's bytes is
+    // checked once, at enumeration, and never again.
+    system
+        if f.transfer_size > buffer_len
+            return Some(DfuObjectTooLarge(f.transfer_size, buffer_len))
+        return None
 
 // The interface descriptor for a DFU interface in the given mode.
 //
@@ -128,7 +202,10 @@ pub fn check_functional(f: DfuFunctional, buffer_len: Int) -> ?DfuError []
 // application or a bootloader.
 pub fn dfu_interface_desc(interface_number: Int, alternate: Int, protocol: Int,
                           i_interface: Int) -> UsbInterfaceDesc []
-    todo("dfu-nv.dfuusb.dfu_interface_desc")
+    // No endpoints: DFU is a class that speaks entirely over endpoint
+    // 0, which is why it needs no bulk endpoint and no data toggle.
+    usbdesc.interface_desc(interface_number, alternate, 0, DFU_INTERFACE_CLASS,
+                           DFU_INTERFACE_SUBCLASS, protocol, i_interface)
 
 // How many bytes a DFU function adds to a configuration: the interface
 // descriptor plus the functional one, and no endpoints at all.
@@ -145,7 +222,7 @@ pub fn dfu_interface_desc(interface_number: Int, alternate: Int, protocol: Int,
 //     println("${dfuusb.dfu_total_len()}")   // 18
 // ```
 pub fn dfu_total_len() -> Int []
-    todo("dfu-nv.dfuusb.dfu_total_len")
+    DFU_FUNCTIONAL_LEN + usbdesc.USB_INTERFACE_DESC_LEN
 
 // ── The class requests as control transfers ──────────────────────────
 
@@ -172,7 +249,7 @@ pub const DFU_REQ_TYPE_IN = 0xA1
 //     println("${usbctl.setup_request(s)}")   // 3
 // ```
 pub fn setup_for(request: Int, value: Int, interface: Int, len: Int) -> UsbSetup []
-    todo("dfu-nv.dfuusb.setup_for")
+    usbctl.setup(request_type_for(request), request, value, interface, len)
 
 // The DFU request a setup packet carries, or -1 when it is not a DFU
 // request at all.
@@ -189,15 +266,28 @@ pub fn setup_for(request: Int, value: Int, interface: Int, len: Int) -> UsbSetup
 //     println("${dfuusb.request_of(s)}")   // 3, GETSTATUS
 // ```
 pub fn request_of(s: UsbSetup) -> Int []
-    todo("dfu-nv.dfuusb.request_of")
+    // Three questions, and a setup packet has to answer all three: a
+    // class request, to an interface, with one of the seven request
+    // codes.  A standard GET_DESCRIPTOR is a class request's shape with
+    // a request code that happens to fall in the same range, which is
+    // why the kind is asked first.
+    if usbctl.setup_kind(s) != usbctl.USB_REQ_TYPE_CLASS
+        0 - 1
+    else if usbctl.setup_recipient(s) != usbctl.USB_RECIP_INTERFACE
+        0 - 1
+    else if usbctl.setup_request(s) < DFU_REQ_DETACH
+            or usbctl.setup_request(s) > DFU_REQ_ABORT
+        0 - 1
+    else
+        usbctl.setup_request(s)
 
 // The block number a DNLOAD or UPLOAD setup packet carries.
 pub fn block_of(s: UsbSetup) -> Int []
-    todo("dfu-nv.dfuusb.block_of")
+    usbctl.setup_value(s)
 
 // Whether a setup packet is a DFU class request at all.
 pub fn is_dfu_request(s: UsbSetup) -> Bool []
-    todo("dfu-nv.dfuusb.is_dfu_request")
+    request_of(s) >= 0
 
 // What a device in `state` should do with this setup packet.
 //
@@ -218,13 +308,19 @@ pub fn is_dfu_request(s: UsbSetup) -> Bool []
 //     println("${dfustate.step_action(st)}")
 // ```
 pub fn step_for(state: Int, s: UsbSetup, reported: DfuStatus) -> DfuStep []
-    todo("dfu-nv.dfuusb.step_for")
+    // The USB half — the control transfer itself — belongs to the
+    // device's driver; what crosses here is the request, its length and
+    // the status the device reports when it is asked for one.
+    dfustate.step(state, request_of(s), usbctl.setup_length(s), reported)
 
 // ── The two enumerations ─────────────────────────────────────────────
 
 // Whether an interface descriptor describes a DFU interface.
 pub fn is_dfu_interface(d: UsbInterfaceDesc) -> Bool []
-    todo("dfu-nv.dfuusb.is_dfu_interface")
+    // The class triple: 0xFE application-specific, subclass 1, and a
+    // protocol byte that says which of the two enumerations this is.
+    usbdesc.interface_class(d) == DFU_INTERFACE_CLASS
+        and usbdesc.interface_sub_class(d) == DFU_INTERFACE_SUBCLASS
 
 // Whether an interface descriptor describes a device in run-time mode
 // — an application with DFU bolted on, where only DETACH and GETSTATUS
@@ -234,11 +330,15 @@ pub fn is_dfu_interface(d: UsbInterfaceDesc) -> Bool []
 // otherwise inexplicable stall: a DNLOAD to an application-mode device
 // is refused, and the way in is DETACH followed by a bus reset.
 pub fn is_runtime_mode(d: UsbInterfaceDesc) -> Bool []
-    todo("dfu-nv.dfuusb.is_runtime_mode")
+    // The class is checked as well as the protocol, because a boot
+    // keyboard's interface is 0x03 / 0x01 / 0x01 and a host that asked
+    // only about the protocol would take it for an application with DFU
+    // bolted on.
+    is_dfu_interface(d) and usbdesc.interface_protocol(d) == DFU_RUNTIME_PROTOCOL
 
 // Whether an interface descriptor describes a bootloader.
 pub fn is_dfu_mode(d: UsbInterfaceDesc) -> Bool []
-    todo("dfu-nv.dfuusb.is_dfu_mode")
+    is_dfu_interface(d) and usbdesc.interface_protocol(d) == DFU_MODE_PROTOCOL
 
 // How long a host should wait for a device to come back after DETACH,
 // given the functional descriptor it read.
@@ -249,4 +349,4 @@ pub fn is_dfu_mode(d: UsbInterfaceDesc) -> Bool []
 // leaving a bare sleep in a host loop is what makes it adjustable and
 // visible.
 pub fn detach_wait_ms(f: DfuFunctional) -> Int []
-    todo("dfu-nv.dfuusb.detach_wait_ms")
+    f.detach_timeout_ms + DFU_REENUMERATE_MS

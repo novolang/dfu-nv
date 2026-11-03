@@ -1,7 +1,5 @@
 // dfucrc.nv — the one line that reaches crc-nv.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // A WHOLE MODULE FOR FOUR FUNCTIONS, for a reason that is about where
 // a dependency is NAMED rather than about what it does.  Every other
 // module in this package takes a CRC-32 as an `Int` the caller
@@ -20,6 +18,20 @@
 // value over the nine bytes `123456789` is 0xcbf43926, which
 // `DFU_CRC32_CHECK` carries so a test can assert the algorithm rather
 // than assume it.
+
+use crc
+
+// The algorithm, built fresh per call.
+//
+// crc-nv's `Crc` is a table and three constants rather than a running
+// state, so there is nothing to keep between calls and nothing here
+// that a device has to hold.  A private helper rather than a constant
+// for that reason: a module-level `Crc` would be shared state, and
+// shared state is what `[mutate]` is for and what a bootloader cannot
+// afford.
+@tier(app)
+fn crc32_algo() -> Crc
+    crc.crc32()
 
 // The published check value of CRC-32 over the nine bytes
 // `123456789`: 0xcbf43926.
@@ -43,32 +55,42 @@ pub const DFU_CRC32_CHECK = 0xCBF43926
 //     println("${dfucrc.crc32(bytes.from_str("123456789"))}")
 //     // 3421780262, which is 0xcbf43926 — the published check value
 // ```
-pub fn crc32(data: Bytes) -> Int []
-    todo("dfu-nv.dfucrc.crc32")
+pub @tier(app)
+fn crc32(data: Bytes) -> Int []
+    let algo = crc32_algo()
+    algo.checksum(data)
 
 // The state a fresh CRC-32 starts from.
 //
 // Not a check value: the final xor has not been applied, so nothing
 // should compare against it.
-pub fn crc32_start() -> Int []
-    todo("dfu-nv.dfucrc.crc32_start")
+pub @tier(app)
+fn crc32_start() -> Int []
+    let algo = crc32_algo()
+    algo.start()
 
 // One byte folded into a running state.
 //
 // The function a device uses: bytes arrive off a UART or out of a
 // control transfer one at a time, and this takes and answers an `Int`
 // with no buffer anywhere.
-pub fn crc32_step(state: Int, byte: Int) -> Int []
-    todo("dfu-nv.dfucrc.crc32_step")
+pub @tier(app)
+fn crc32_step(state: Int, byte: Int) -> Int []
+    let algo = crc32_algo()
+    algo.step(state, byte)
 
 // A run of bytes folded into a running state.
-pub fn crc32_update(state: Int, data: Bytes) -> Int []
-    todo("dfu-nv.dfucrc.crc32_update")
+pub @tier(app)
+fn crc32_update(state: Int, data: Bytes) -> Int []
+    let algo = crc32_algo()
+    algo.update(state, data)
 
 // The check value a running state has reached.
 //
 // A separate call from `crc32_update` because the final xor is what
 // turns a state into a check value — a caller that compared the
 // running state against a declared CRC would never match.
-pub fn crc32_finish(state: Int) -> Int []
-    todo("dfu-nv.dfucrc.crc32_finish")
+pub @tier(app)
+fn crc32_finish(state: Int) -> Int []
+    let algo = crc32_algo()
+    algo.finish(state)

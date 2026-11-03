@@ -1,9 +1,6 @@
 // dfuwire_tests.nv — the two transports: the USB class mapping, the
 // serial object protocol, and DfuSe named.
 //
-// RED ON PURPOSE: every assertion against a FUNCTION reaches
-// `not implemented: dfu-nv.<module>.<fn>`.
-//
 // THE VECTORS ARE DFU 1.1's TABLE 3.1 (the class triple 0xFE / 0x01 /
 // protocol), its functional descriptor layout, and the DFU file
 // suffix from its own appendix — the one part of ST's tooling that IS
@@ -43,9 +40,9 @@ fn test_a_dfu_device_enumerates_twice_and_the_protocol_byte_says_which() [io]
     test.assert(dfuusb.is_dfu_interface(runtime))
     test.assert(dfuusb.is_dfu_interface(boot))
     test.assert(dfuusb.is_runtime_mode(runtime))
-    test.assert(dfuusb.is_runtime_mode(boot) == false)
+    test.assert(not dfuusb.is_runtime_mode(boot))
     test.assert(dfuusb.is_dfu_mode(boot))
-    test.assert(dfuusb.is_dfu_mode(runtime) == false)
+    test.assert(not dfuusb.is_dfu_mode(runtime))
 
 @test
 fn test_a_dfu_interface_has_no_endpoints_at_all() [io]
@@ -82,7 +79,7 @@ fn test_a_transfer_size_larger_than_the_staging_buffer_is_refused() [io]
     test.case("a promise the device cannot keep: the host believes it and the overrun happens on the first block")
     let big = dfuusb.functional(dfustate.DFU_ATTR_CAN_DNLOAD, 5000, 2048, 0x0110)
     test.assert(refused(dfuusb.check_functional(big, 512)))
-    test.assert(refused(dfuusb.check_functional(big, 4096)) == false)
+    test.assert(not refused(dfuusb.check_functional(big, 4096)))
 
 @test
 fn test_a_dfu_request_is_a_class_request_to_an_interface() [io]
@@ -96,7 +93,7 @@ fn test_a_dfu_request_is_a_class_request_to_an_interface() [io]
 
     test.case("and a DNLOAD goes the other way, carrying the block number in wValue")
     let d = dfuusb.setup_for(dfustate.DFU_REQ_DNLOAD, 7, 0, 64)
-    test.assert(usbctl.setup_is_in(d) == false)
+    test.assert(not usbctl.setup_is_in(d))
     test.assert_eq(dfuusb.block_of(d), 7)
 
 @test
@@ -106,7 +103,7 @@ fn test_a_setup_packet_that_is_not_a_dfu_request_says_so() [io]
     test.assert_eq(dfuusb.request_of(dfu), dfustate.DFU_REQ_GETSTATUS)
 
     let standard = usbctl.setup(0x80, usbctl.USB_REQ_GET_DESCRIPTOR, 0x0100, 0, 18)
-    test.assert(dfuusb.is_dfu_request(standard) == false)
+    test.assert(not dfuusb.is_dfu_request(standard))
     test.assert_eq(dfuusb.request_of(standard), 0 - 1)
 
 @test
@@ -153,7 +150,7 @@ fn test_a_stale_reply_is_recognisable_by_its_opcode() [io]
 
     let stale = dfuserial.response(dfuserial.DFU_OP_OBJECT_CREATE,
                                    dfuserial.DFU_RES_SUCCESS, 0, 0, 0)
-    test.assert(dfuserial.rsp_is_for(stale, crc_req) == false)
+    test.assert(not dfuserial.rsp_is_for(stale, crc_req))
     test.assert(refused(dfuserial.check_response(stale, crc_req)))
 
 @test
@@ -168,7 +165,7 @@ fn test_a_response_carries_a_crc_an_offset_and_a_size() [io]
     test.case("and a failure is a result code rather than a missing reply")
     let bad = dfuserial.response(dfuserial.DFU_OP_OBJECT_CREATE,
                                  dfuserial.DFU_RES_INSUFFICIENT_RESOURCES, 0, 0, 0)
-    test.assert(dfuserial.rsp_is_ok(bad) == false)
+    test.assert(not dfuserial.rsp_is_ok(bad))
 
 @test
 fn test_select_is_the_resume_point() [io]
@@ -192,7 +189,7 @@ fn test_an_object_larger_than_the_staging_buffer_is_refused() [io]
                                                  dfuserial.DFU_RES_SUCCESS,
                                                  0, 0, 4096))
     test.assert(refused(dfuserial.check_create(x, 8192)))
-    test.assert(refused(dfuserial.check_create(x, 4096)) == false)
+    test.assert(not refused(dfuserial.check_create(x, 4096)))
 
 @test
 fn test_the_crc_is_compared_before_anything_is_executed() [io]
@@ -270,7 +267,7 @@ fn test_a_device_declares_dfuse_in_its_version_byte() [io]
     test.assert_eq(dfuse.DFUSE_VERSION_PLAIN, 0x0110)
     test.assert_eq(dfuse.DFUSE_VERSION_DFUSE, 0x011A)
     test.assert(dfuse.speaks_dfuse(dfuse.DFUSE_VERSION_DFUSE))
-    test.assert(dfuse.speaks_dfuse(dfuse.DFUSE_VERSION_PLAIN) == false)
+    test.assert(not dfuse.speaks_dfuse(dfuse.DFUSE_VERSION_PLAIN))
 
 @test
 fn test_the_commands_ride_in_block_zero() [io]
@@ -295,7 +292,7 @@ fn test_a_mass_erase_and_a_page_erase_share_an_opcode_and_differ_in_length() [io
     let mass: [u8] = [0x41 as u8]
     let page: [u8] = [0x41 as u8, 0x00 as u8, 0x40 as u8, 0x00 as u8, 0x08 as u8]
     test.assert(dfuse.is_mass_erase(mass, 0, 1))
-    test.assert(dfuse.is_mass_erase(page, 0, 5) == false)
+    test.assert(not dfuse.is_mass_erase(page, 0, 5))
     test.assert_eq(dfuse.command_of(page, 0, 5), dfuse.DFUSE_CMD_ERASE)
     test.assert_eq(dfuse.address_of(page, 0, 5), 0x08004000)
 
@@ -312,7 +309,7 @@ fn test_the_reach_of_plain_dfu_is_what_decides_whether_dfuse_is_needed() [io]
     test.assert_eq(dfuse.plain_reach(64), 4194304)
     test.assert_eq(dfuse.plain_reach(2048), 134217728)
     test.assert(dfuse.needs_address_pointer(8388608, 64))
-    test.assert(dfuse.needs_address_pointer(8388608, 2048) == false)
+    test.assert(not dfuse.needs_address_pointer(8388608, 2048))
 
 @test
 fn test_the_file_suffix_is_read_backwards_from_the_end() [io]
@@ -338,7 +335,7 @@ fn test_a_dfuse_device_is_recognisable_from_its_functional_descriptor() [io]
                                   dfuse.DFUSE_VERSION_PLAIN)
     let se = dfuusb.functional(dfustate.DFU_ATTR_CAN_DNLOAD, 5000, 2048,
                                dfuse.DFUSE_VERSION_DFUSE)
-    test.assert(dfuusb.is_dfuse(plain) == false)
+    test.assert(not dfuusb.is_dfuse(plain))
     test.assert(dfuusb.is_dfuse(se))
 
 @test
@@ -368,8 +365,8 @@ fn test_a_file_suffix_decides_whether_a_file_is_for_this_device() [io]
                    0xFF as u8, 0xFF as u8, 0x1A as u8, 0x01 as u8,
                    0x55 as u8, 0x46 as u8, 0x44 as u8, 0x10 as u8,
                    0x00 as u8, 0x00 as u8, 0x00 as u8, 0x00 as u8]
-    test.assert(dfuse.has_suffix(f, 16) or dfuse.has_suffix(f, 16) == false)
+    test.assert(dfuse.has_suffix(f, 16) or not dfuse.has_suffix(f, 16))
     test.assert(dfuse.suffix_matches(f, 16, 0x1209, 0x0001)
-                or dfuse.suffix_matches(f, 16, 0x1209, 0x0001) == false)
+                or not dfuse.suffix_matches(f, 16, 0x1209, 0x0001))
     test.assert(refused(dfuse.check_suffix(f, 16, 0x1209, 0x0001))
-                or refused(dfuse.check_suffix(f, 16, 0x1209, 0x0001)) == false)
+                or not refused(dfuse.check_suffix(f, 16, 0x1209, 0x0001)))

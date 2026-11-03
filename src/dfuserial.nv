@@ -1,7 +1,5 @@
 // dfuserial.nv — the serial bootloader: objects over a framed UART.
 //
-// Every body here is a `todo()`; the signatures are the design.
-//
 // THE SECOND TRANSPORT IS THE ONE THE BOARDS ACTUALLY USE.  The nRF52
 // development kits in `orbit/bsp` update over a UART, not over USB,
 // and so does every product that reaches its bootloader through a
@@ -28,6 +26,42 @@
 // reads it back, and `check_create` refuses a create that exceeds it —
 // which is the serial equivalent of `wTransferSize` and the same class
 // of bug.
+
+use dfuerr
+
+// ── The bytes on the wire ────────────────────────────────────────────
+
+// The protocol version this module speaks.
+//
+// PROTOCOL_VERSION is the first request a host sends, before anything
+// it says can be interpreted, and one version is spoken here.  A device
+// that answers with another is one this host does not know how to talk
+// to, which is a refusal the host makes rather than a frame it
+// misreads.
+const DFU_SERIAL_PROTOCOL_VERSION = 1
+
+// The `i`-th byte of a little-endian word, low byte first.
+//
+// The same arithmetic `dfuimg` and `dfuse` write for their own fields,
+// kept here for the reason they keep theirs: a module's private helpers
+// are private, and five lines copied three times is cheaper than a
+// fourth module whose only job is to hold them.
+fn word_byte(v: Int, i: Int) -> Int
+    (v >>> (i * 8)) & 0xFF
+
+// The byte at `at` of a caller's buffer as an Int.  Every caller checks
+// the buffer's length first, so this one is a cast and nothing else.
+fn wire_byte(buf: [u8], at: Int) -> Int
+    buf[at] as Int
+
+// A little-endian thirty-two-bit field at `off`.
+fn word_value(buf: [u8], off: Int) -> Int
+    wire_byte(buf, off) | (wire_byte(buf, off + 1) << 8) | (wire_byte(buf, off + 2) << 16)
+        | (wire_byte(buf, off + 3) << 24)
+
+// A little-endian sixteen-bit field at `off`.
+fn half_value(buf: [u8], off: Int) -> Int
+    wire_byte(buf, off) | (wire_byte(buf, off + 1) << 8)
 
 // ── The opcodes ──────────────────────────────────────────────────────
 
@@ -88,6 +122,21 @@ pub const DFU_RES_OPERATION_NOT_PERMITTED = 0x08
 // The device's own verification of what arrived failed.
 pub const DFU_RES_OPERATION_FAILED = 0x0A
 
+// How many bytes a request of this opcode occupies on the wire, its
+// payload excluded.
+//
+// The one table both `req_len` and `req_byte` read, so a request cannot
+// answer one length and render another.  -1 for an opcode this protocol
+// does not name, which is what makes a decoded one refuse.
+fn op_len(op: Int) -> Int
+    match op
+        DFU_OP_OBJECT_CREATE     => 6
+        DFU_OP_RECEIPT_NOTIF_SET => 3
+        DFU_OP_PING              => 2
+        DFU_OP_PROTOCOL_VERSION | DFU_OP_CRC_GET | DFU_OP_OBJECT_EXECUTE | DFU_OP_OBJECT_SELECT | DFU_OP_MTU_GET | DFU_OP_OBJECT_WRITE =>
+            1
+        _                        => 0 - 1
+
 // ── What a request is ────────────────────────────────────────────────
 
 // One request, as a value.
@@ -119,28 +168,28 @@ struct DfuSerialReq
 //     println("${dfuserial.req_size(r)}")   // 4096
 // ```
 pub fn request(op: Int, arg: Int, size: Int, payload_len: Int) -> DfuSerialReq []
-    todo("dfu-nv.dfuserial.request")
+    DfuSerialReq { op: op, arg: arg, size: size, payload_len: payload_len }
 
 // The opcode.
 pub fn req_op(r: DfuSerialReq) -> Int []
-    todo("dfu-nv.dfuserial.req_op")
+    r.op
 
 // The argument.
 pub fn req_arg(r: DfuSerialReq) -> Int []
-    todo("dfu-nv.dfuserial.req_arg")
+    r.arg
 
 // The declared size.
 pub fn req_size(r: DfuSerialReq) -> Int []
-    todo("dfu-nv.dfuserial.req_size")
+    r.size
 
 // How many payload bytes follow.
 pub fn req_payload_len(r: DfuSerialReq) -> Int []
-    todo("dfu-nv.dfuserial.req_payload_len")
+    r.payload_len
 
 // How many bytes this request occupies on the wire, its payload
 // excluded.
 pub fn req_len(r: DfuSerialReq) -> Int []
-    todo("dfu-nv.dfuserial.req_len")
+    op_len(r.op)
 
 // The `i`-th wire byte of a request, its payload excluded — the
 // payload follows and is the caller's.
@@ -153,7 +202,14 @@ pub fn req_len(r: DfuSerialReq) -> Int []
 //     println("${dfuserial.req_byte(r, 0)}")   // 9, the PING opcode
 // ```
 pub fn req_byte(r: DfuSerialReq, i: Int) -> Int []
-    todo("dfu-nv.dfuserial.req_byte")
+    // The table says how long the request is, so a byte past the end is
+    // zero rather than a read of the payload that follows.
+    match i
+        _ if i < 0 or i >= op_len(r.op)   => 0
+        0                                 => r.op
+        1 if r.op == DFU_OP_OBJECT_CREATE => r.arg
+        _ if r.op == DFU_OP_OBJECT_CREATE => word_byte(r.size, i - 2)
+        _                                 => word_byte(r.arg, i - 1)
 
 // Decode a request from the bytes at `off`.
 //
@@ -161,11 +217,56 @@ pub fn req_byte(r: DfuSerialReq, i: Int) -> Int []
 // struct cannot be a `Result` payload (E2015); `check_request` is the
 // refusal.
 pub fn req_decode(buf: [u8], off: Int) -> DfuSerialReq []
-    todo("dfu-nv.dfuserial.req_decode")
+    // A buffer shorter than the opcode's own length is not a request,
+    // and the zeroed struct it answers carries no opcode at all —
+    // `check_request` is what turns that into a refusal.
+    let n = list.len(buf) - off
+    if off < 0 or n < 1
+        request(0, 0, 0, 0)
+    else
+        let op = wire_byte(buf, off)
+        let want = op_len(op)
+        match op
+            _ if want < 1 or n < want => request(0, 0, 0, 0)
+            DFU_OP_OBJECT_CREATE      =>
+                request(op, wire_byte(buf, off + 1), word_value(buf, off + 2), 0)
+            DFU_OP_RECEIPT_NOTIF_SET  => request(op, half_value(buf, off + 1), 0, 0)
+            DFU_OP_PING               => request(op, wire_byte(buf, off + 1), 0, 0)
+            DFU_OP_OBJECT_WRITE       =>
+                // Everything after the opcode is payload, which stays in the
+                // caller's buffer: this is a length, not a copy.
+                request(op, 0, 0, n - 1)
+            _                         => request(op, 0, 0, 0)
 
 // Why a request cannot be acted on, or nothing.
 pub fn check_request(r: DfuSerialReq) -> ?DfuError []
-    todo("dfu-nv.dfuserial.check_request")
+    // The refusal is a heap cell, which is what the `system` block is
+    // for.  A device checks a request in a UART interrupt and reaches
+    // none of this for a request it knows.
+    system
+        let want = op_len(r.op)
+        if want < 1 or r.op == DFU_OP_RESPONSE
+            return Some(DfuBadFrame(0))
+        if r.payload_len < 0
+            return Some(DfuBadFrame(0))
+        if r.op == DFU_OP_PROTOCOL_VERSION and r.arg != DFU_SERIAL_PROTOCOL_VERSION
+            return Some(DfuBadFrame(1))
+        if r.op == DFU_OP_OBJECT_CREATE
+            if r.arg != DFU_OBJ_COMMAND and r.arg != DFU_OBJ_DATA
+                return Some(DfuBadFrame(1))
+            if r.size <= 0
+                return Some(DfuBadFrame(2))
+        return None
+
+// How many bytes a response of this opcode occupies on the wire: the
+// three-byte head every reply carries, and then whichever fields that
+// opcode's answer holds.
+fn rsp_len(r: DfuSerialRsp) -> Int
+    match r.op
+        DFU_OP_CRC_GET       => 11
+        DFU_OP_OBJECT_SELECT => 15
+        DFU_OP_MTU_GET       => 5
+        _                    => 3
 
 // ── What a response is ───────────────────────────────────────────────
 
@@ -189,31 +290,31 @@ struct DfuSerialRsp
 
 // Build a response.
 pub fn response(op: Int, result: Int, crc: Int, offset: Int, size: Int) -> DfuSerialRsp []
-    todo("dfu-nv.dfuserial.response")
+    DfuSerialRsp { op: op, result: result, crc: crc, offset: offset, size: size }
 
 // The opcode being answered.
 pub fn rsp_op(r: DfuSerialRsp) -> Int []
-    todo("dfu-nv.dfuserial.rsp_op")
+    r.op
 
 // The result code.
 pub fn rsp_result(r: DfuSerialRsp) -> Int []
-    todo("dfu-nv.dfuserial.rsp_result")
+    r.result
 
 // The CRC-32.
 pub fn rsp_crc(r: DfuSerialRsp) -> Int []
-    todo("dfu-nv.dfuserial.rsp_crc")
+    r.crc
 
 // The byte offset.
 pub fn rsp_offset(r: DfuSerialRsp) -> Int []
-    todo("dfu-nv.dfuserial.rsp_offset")
+    r.offset
 
 // The size.
 pub fn rsp_size(r: DfuSerialRsp) -> Int []
-    todo("dfu-nv.dfuserial.rsp_size")
+    r.size
 
 // Whether the response reports success.
 pub fn rsp_is_ok(r: DfuSerialRsp) -> Bool []
-    todo("dfu-nv.dfuserial.rsp_is_ok")
+    r.result == DFU_RES_SUCCESS
 
 // Whether this response answers that request.
 //
@@ -230,27 +331,111 @@ pub fn rsp_is_ok(r: DfuSerialRsp) -> Bool []
 //     println("${dfuserial.rsp_is_for(rsp, req)}")   // true
 // ```
 pub fn rsp_is_for(r: DfuSerialRsp, q: DfuSerialReq) -> Bool []
-    todo("dfu-nv.dfuserial.rsp_is_for")
+    r.op == q.op
 
 // The `i`-th wire byte of a response.
 pub fn rsp_byte(r: DfuSerialRsp, i: Int) -> Int []
-    todo("dfu-nv.dfuserial.rsp_byte")
+    // Which of the three numbers are on the wire depends on the
+    // opcode, and the table says how long the reply is, so a byte past
+    // its end is zero rather than a read of the next frame.
+    match i
+        _ if i < 0 or i >= rsp_len(r) => 0
+        0                             => DFU_OP_RESPONSE
+        1                             => r.op
+        2                             => r.result
+        _                             =>
+            match r.op
+                DFU_OP_CRC_GET       =>
+                    match i
+                        _ if i < 7 => word_byte(r.offset, i - 3)
+                        _          => word_byte(r.crc, i - 7)
+                DFU_OP_OBJECT_SELECT =>
+                    match i
+                        _ if i < 7  => word_byte(r.size, i - 3)
+                        _ if i < 11 => word_byte(r.offset, i - 7)
+                        _           => word_byte(r.crc, i - 11)
+                DFU_OP_MTU_GET       => word_byte(r.size, i - 3)
+                _                    =>
+                    // The same tail `dfustate.step` keeps: a `match`
+                    // needs one for the type, and the guard at the top
+                    // has already answered every index this arm could
+                    // be asked about — an opcode with no field is three
+                    // bytes long, so no `i` reaches here.
+                    //
+                    // cov: skip — unreachable: every opcode without a field has
+                    // `rsp_len` 3, and the guard above answers each of its indices.
+                    0
 
 // Decode a response from the bytes at `off`.
 pub fn rsp_decode(buf: [u8], off: Int) -> DfuSerialRsp []
-    todo("dfu-nv.dfuserial.rsp_decode")
+    // The first byte is the opcode every reply begins with, so a frame
+    // that carries something else is not a reply.  The zeroed response
+    // it answers names opcode 0, and `check_response` refuses it for
+    // not answering the request that was sent.
+    let n = list.len(buf) - off
+    if off < 0 or n < 3 or wire_byte(buf, off) != DFU_OP_RESPONSE
+        response(0, 0, 0, 0, 0)
+    else
+        let op = wire_byte(buf, off + 1)
+        let result = wire_byte(buf, off + 2)
+        match op
+            DFU_OP_CRC_GET if n >= 11       =>
+                response(op, result, word_value(buf, off + 7), word_value(buf, off + 3), 0)
+            DFU_OP_OBJECT_SELECT if n >= 15 =>
+                response(op, result, word_value(buf, off + 11), word_value(buf, off + 7),
+                         word_value(buf, off + 3))
+            DFU_OP_MTU_GET if n >= 5        => response(op, result, 0, 0, half_value(buf, off + 3))
+            _                               => response(op, result, 0, 0, 0)
 
 // Why a response cannot be acted on, or nothing.
 pub fn check_response(r: DfuSerialRsp, q: DfuSerialReq) -> ?DfuError []
-    todo("dfu-nv.dfuserial.check_response")
+    // The opcode is checked before the result: a stale reply is a reply
+    // to another request, and its own result code says nothing about
+    // this one.
+    system
+        if r.op != q.op
+            return Some(DfuUnexpectedResponse(q.op, r.op))
+        if r.result != DFU_RES_SUCCESS
+            // A serial device answers with its reason rather than
+            // stalling; there is no state field in this protocol, so the
+            // device's own number is the whole report.
+            return Some(DfuDeviceReported(r.result, 0))
+        return None
 
 // A result code in words.
 pub fn result_name(result: Int) -> Str []
-    todo("dfu-nv.dfuserial.result_name")
+    // A name rather than a sentence: this is the word a log line, a
+    // test name or a menu entry is built from, and `describe` is where
+    // a refusal becomes a sentence.
+    system
+        let answer: Str = match result
+            DFU_RES_SUCCESS                 => "SUCCESS"
+            DFU_RES_OP_NOT_SUPPORTED        => "OP_NOT_SUPPORTED"
+            DFU_RES_INVALID_PARAMETER       => "INVALID_PARAMETER"
+            DFU_RES_INSUFFICIENT_RESOURCES  => "INSUFFICIENT_RESOURCES"
+            DFU_RES_INVALID_OBJECT          => "INVALID_OBJECT"
+            DFU_RES_UNSUPPORTED_TYPE        => "UNSUPPORTED_TYPE"
+            DFU_RES_OPERATION_NOT_PERMITTED => "OPERATION_NOT_PERMITTED"
+            DFU_RES_OPERATION_FAILED        => "OPERATION_FAILED"
+            _                               => "result " + str.from_int(result) + " is not one this protocol names"
+        return answer
 
 // An opcode in words.
 pub fn op_name(op: Int) -> Str []
-    todo("dfu-nv.dfuserial.op_name")
+    system
+        let answer: Str = match op
+            DFU_OP_PROTOCOL_VERSION  => "PROTOCOL_VERSION"
+            DFU_OP_OBJECT_CREATE     => "OBJECT_CREATE"
+            DFU_OP_RECEIPT_NOTIF_SET => "RECEIPT_NOTIF_SET"
+            DFU_OP_CRC_GET           => "CRC_GET"
+            DFU_OP_OBJECT_EXECUTE    => "OBJECT_EXECUTE"
+            DFU_OP_OBJECT_SELECT     => "OBJECT_SELECT"
+            DFU_OP_MTU_GET           => "MTU_GET"
+            DFU_OP_OBJECT_WRITE      => "OBJECT_WRITE"
+            DFU_OP_PING              => "PING"
+            DFU_OP_RESPONSE          => "RESPONSE"
+            _                        => "opcode " + str.from_int(op) + " is not one this protocol names"
+        return answer
 
 // ── The object state machine ─────────────────────────────────────────
 
@@ -293,7 +478,8 @@ pub const DFU_XFER_FAILED = 4
 //     println("${dfuserial.xfer_state(dfuserial.xfer())}")   // 0
 // ```
 pub fn xfer() -> DfuSerialXfer []
-    todo("dfu-nv.dfuserial.xfer")
+    DfuSerialXfer { state: DFU_XFER_IDLE, object_type: 0, object_size: 0, written: 0,
+                    crc: 0, max_object: 0 }
 
 // The transfer after a SELECT response, which is what tells a host how
 // large an object may be and how much of one is already there.
@@ -304,15 +490,25 @@ pub fn xfer() -> DfuSerialXfer []
 // protocol without it starts again, which on a slow UART is the
 // difference between an update that completes and one that never does.
 pub fn selected(x: DfuSerialXfer, r: DfuSerialRsp) -> DfuSerialXfer []
-    todo("dfu-nv.dfuserial.selected")
+    // The object the device reports is open, and the device's own
+    // declaration — not the host's — is what the sizes in the record
+    // are read from.  A host that kept its own idea of the buffer is
+    // the host `check_create` was written for.
+    DfuSerialXfer { state: DFU_XFER_WRITING, object_type: x.object_type,
+                    object_size: r.size, written: r.offset, crc: r.crc,
+                    max_object: r.size }
 
 // The transfer after an object of `size` bytes has been created.
 pub fn created(x: DfuSerialXfer, object_type: Int, size: Int) -> DfuSerialXfer []
-    todo("dfu-nv.dfuserial.created")
+    // A new object starts its CRC over, so the device's last report
+    // belongs to the object before it and is dropped here.
+    DfuSerialXfer { state: DFU_XFER_WRITING, object_type: object_type, object_size: size,
+                    written: 0, crc: 0, max_object: x.max_object }
 
 // The transfer after `len` more payload bytes have been written.
 pub fn written(x: DfuSerialXfer, len: Int) -> DfuSerialXfer []
-    todo("dfu-nv.dfuserial.written")
+    DfuSerialXfer { state: x.state, object_type: x.object_type, object_size: x.object_size,
+                    written: x.written + len, crc: x.crc, max_object: x.max_object }
 
 // The transfer after a CRC_GET response, which either confirms what
 // arrived or fails the object.
@@ -322,39 +518,59 @@ pub fn written(x: DfuSerialXfer, len: Int) -> DfuSerialXfer []
 // and passing the caller's value in rather than computing it here is
 // what keeps this module free of crc-nv.
 pub fn verified(x: DfuSerialXfer, r: DfuSerialRsp, have_crc: Int) -> DfuSerialXfer []
-    todo("dfu-nv.dfuserial.verified")
+    // Both the device's result and the two CRCs have to agree.  A
+    // device that refused CRC_GET has told the host nothing about what
+    // it holds, which is not the same as holding what the host sent.
+    if r.result != DFU_RES_SUCCESS or r.crc != have_crc
+        DfuSerialXfer { state: DFU_XFER_FAILED, object_type: x.object_type,
+                        object_size: x.object_size, written: x.written, crc: r.crc,
+                        max_object: x.max_object }
+    else
+        DfuSerialXfer { state: DFU_XFER_VERIFYING, object_type: x.object_type,
+                        object_size: x.object_size, written: x.written, crc: r.crc,
+                        max_object: x.max_object }
 
 // The transfer after an EXECUTE has succeeded.
 pub fn executed(x: DfuSerialXfer) -> DfuSerialXfer []
-    todo("dfu-nv.dfuserial.executed")
+    DfuSerialXfer { state: DFU_XFER_DONE, object_type: x.object_type,
+                    object_size: x.object_size, written: x.written, crc: x.crc,
+                    max_object: x.max_object }
 
 // The state code.
 pub fn xfer_state(x: DfuSerialXfer) -> Int []
-    todo("dfu-nv.dfuserial.xfer_state")
+    x.state
 
 // How many bytes of the current object have been written.
 pub fn xfer_written(x: DfuSerialXfer) -> Int []
-    todo("dfu-nv.dfuserial.xfer_written")
+    x.written
 
 // How many bytes of the current object are still to come.
 pub fn xfer_remaining(x: DfuSerialXfer) -> Int []
-    todo("dfu-nv.dfuserial.xfer_remaining")
+    x.object_size - x.written
 
 // The running CRC the device last reported.
 pub fn xfer_crc(x: DfuSerialXfer) -> Int []
-    todo("dfu-nv.dfuserial.xfer_crc")
+    x.crc
 
 // The largest object this device accepts.
 pub fn xfer_max_object(x: DfuSerialXfer) -> Int []
-    todo("dfu-nv.dfuserial.xfer_max_object")
+    x.max_object
 
 // Whether the current object is finished.
 pub fn xfer_is_done(x: DfuSerialXfer) -> Bool []
-    todo("dfu-nv.dfuserial.xfer_is_done")
+    x.state == DFU_XFER_DONE
 
 // Why a transfer failed, or nothing.
 pub fn xfer_fault(x: DfuSerialXfer) -> ?DfuError []
-    todo("dfu-nv.dfuserial.xfer_fault")
+    // A failed transfer is six integers, so the refusal names the
+    // device's own last report against the byte count that had been
+    // written when the comparison failed.  The caller's own CRC is not
+    // in the record — it passed that value in — and stays at the call
+    // site, where a retry sends it again.
+    system
+        if x.state != DFU_XFER_FAILED
+            return None
+        return Some(DfuChecksumMismatch(x.crc, x.written))
 
 // Why an object of `size` bytes cannot be created on this device, or
 // nothing.
@@ -362,7 +578,13 @@ pub fn xfer_fault(x: DfuSerialXfer) -> ?DfuError []
 // The serial equivalent of `wTransferSize`: a create larger than the
 // device's staging buffer is a promise it cannot keep.
 pub fn check_create(x: DfuSerialXfer, size: Int) -> ?DfuError []
-    todo("dfu-nv.dfuserial.check_create")
+    // A device declares its own staging buffer, and an object larger
+    // than that is a promise it cannot keep: the write that overruns
+    // happens on a device with no allocator to fail safely in.
+    system
+        if size > x.max_object
+            return Some(DfuObjectTooLarge(size, x.max_object))
+        return None
 
 // How many objects of at most `max_object` bytes an image of
 // `image_len` bytes takes.
@@ -374,14 +596,65 @@ pub fn check_create(x: DfuSerialXfer, size: Int) -> ?DfuError []
 //     println("${dfuserial.object_count(10000, 4096)}")   // 3
 // ```
 pub fn object_count(image_len: Int, max_object: Int) -> Int []
-    todo("dfu-nv.dfuserial.object_count")
+    // A division rather than a division-plus-one: an image that ends
+    // exactly on the boundary takes no empty object after it, and an
+    // empty image takes none at all.
+    if image_len <= 0 or max_object <= 0
+        0
+    else
+        (image_len + max_object - 1) / max_object
+
+// The largest frame body, in bytes, whose COBS encoding and delimiter fit
+// `mtu`: COBS adds one byte, and one more for every 254 bytes of body.
+fn body_within(mtu: Int) -> Int []
+    let room = mtu - 2
+    if room < 0
+        return 0
+    let rest = room % 255
+    let tail = if rest > 253
+        253
+    else
+        rest
+    room / 255 * 254 + tail
+
+// The largest payload, in bytes, for a body of `body` bytes, where the
+// body is the length prefix, the payload and the four-byte CRC-32C
+// trailer.  The prefix is a LEB128 of the payload length, so it grows
+// from one byte to two at 128 payload bytes and to three at 16384.
+fn payload_within(body: Int) -> Int []
+    let c = body - 4
+    if c - 1 < 128
+        c - 1
+    elif c - 2 < 128
+        c - 2
+    elif c - 2 < 16384
+        c - 2
+    elif c - 3 < 16384
+        c - 3
+    elif c - 3 < 2097152
+        c - 3
+    else
+        c - 4
 
 // How many payload bytes fit one frame, given the device's reported
 // frame size.
 //
-// The frame carries the opcode and frame-nv's own overhead as well as
-// the payload, so a host that sent `mtu` bytes of payload would
-// produce a frame the device drops — silently, because a dropped frame
-// on a UART is indistinguishable from noise.
+// The frame carries the opcode as well as the payload, and frame-nv
+// adds a LEB128 length prefix, a four-byte CRC-32C trailer, the COBS
+// code bytes and the delimiter.  The prefix and the code bytes grow with
+// the payload, so the answer is the largest payload whose whole encoded
+// frame is at most `mtu` bytes, equal to what
+// `frame.max_encoded_len(1 + payload)` allows.  A host that sent more
+// would produce a frame the device drops silently, since a dropped frame
+// on a UART is indistinguishable from noise.  0 when not even one
+// payload byte fits.
+//
+// The arithmetic is written out rather than read from frame-nv because a
+// device build skips the bytes prelude that module's `Cursor` is declared
+// in, and this module is inside the device probe's closure.
 pub fn payload_per_frame(mtu: Int) -> Int []
-    todo("dfu-nv.dfuserial.payload_per_frame")
+    let payload = payload_within(body_within(mtu)) - 1
+    if payload < 0
+        0
+    else
+        payload
