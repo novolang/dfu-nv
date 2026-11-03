@@ -29,8 +29,11 @@ version = "0.1.9"
 hash = "e927b1d4fbf85b9160f39ad533b982d18c3c149e9e6af2200c24d3db17ca73a4"
 
 [usb-nv]
-source = "path"
-path = "../usb-nv"
+source = "registry"
+url = "https://registry.novo-lang.org"
+req = "^0.1.0"
+version = "0.1.0"
+hash = "6b5fbf692828b6a4878980b11c4bf5dd7efb5d334892471c1d30035cc932ee2a"
 
 [varint-nv]
 source = "registry"
@@ -43,5 +46,5 @@ hash = "54922073594356367df627bc646d98c98b88f7859b594115a093288ffa68e08a"
 source = "registry"
 url = "https://registry.novo-lang.org"
 req = "^0.1.0"
-version = "0.1.5"
-hash = "0ed80f97d393aba2db5983514e1695b5a1cdf2739c7a681c965d6178067eca8f"
+version = "0.1.6"
+hash = "9b26480ec64139ab5946aea6508e70a7b77869d4bb870c75ba91e4b82fcf9d06"

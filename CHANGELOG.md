@@ -5,11 +5,13 @@ All notable changes to dfu-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
-## Unreleased
+## 0.1.0 — 2026-11-03
 
 ### Changed
 
 - Internal: ladders rewritten as match. The byte faces, the opcode, result and state names, the DfuSe and serial dispatch and the DFU request table read as one match on the index, the opcode or the request code, with a guard where an arm has a second condition. No signature, constant or behaviour changed.
+
+This release requires novo 0.23.0 or later.
 
 ## 0.1.0 — 2026-10-13
 
@@ -106,6 +108,14 @@ with one effect row that had to move, below.  All seven suites under
 - The PATH dependency, the `core` layer, the device claim, the
   signature slot, `novo flash` beside this and the two missing rows
   are as 0.0.1's Known described them.
+
+## 0.0.5 — 2026-10-28
+
+The dependency requirement is raised: `usb-nv` from ^0.0.1 to ^0.0.4.  The newest version of each builds with no migration warning under the 0.22.0 compiler, and the older one drew E2050, E2052 or E2055 warnings into this package's build.  No signature and no behaviour changed.
+
+## 0.0.4 — 2026-10-25
+
+A file that names a sibling module's type, function or constant now has the `use` line for that module (E2033, E2003).  No signature and no behaviour changed.
 
 ## 0.0.3 — 2026-09-25
 

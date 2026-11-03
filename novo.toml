@@ -29,7 +29,7 @@ category    = "embedded"
 tags        = ["dfu", "firmware", "bootloader", "ota", "usb", "serial", "embedded", "crc32"]
 repository  = "https://github.com/novolang/dfu-nv"
 maintainers = ["novo-lang"]
-novo        = ">= 0.20.2"
+novo        = ">= 0.23.0"
 
 # A library: no `main`, so `novo pkg build` type-checks and
 # effect-checks every module under `src/` and writes no binary.
@@ -63,8 +63,7 @@ novo        = ">= 0.20.2"
 # about a descriptor byte.  `dfustate` does NOT name a usb-nv type, on
 # purpose — the state machine is transport-independent and the serial
 # bootloader drives the same one.
-usb-nv = { path = "../usb-nv" }
-# usb-nv = "^0.1.0"
+usb-nv = "^0.1.0"
 
 # crc-nv for the image's CRC-32.
 #
