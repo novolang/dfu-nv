@@ -5,6 +5,12 @@ All notable changes to dfu-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.1.1 — 2026-12-02
+
+### Changed
+
+- The dependency range of crc-nv is `^0.2.0`, and that of frame-nv is `^0.1.10`, the release that asks for it: one version of crc-nv is built into a program, so the two ranges move together.  `dfucrc` calls `crc.crc32()`, which crc-nv 0.2.0 keeps, and the CRC-32 of `123456789` is 0xCBF43926 before and after, pinned by `tests/dfuhost_tests.nv`.  No signature and no answer changes.
+
 ## 0.1.0 — 2026-11-03
 
 ### Changed

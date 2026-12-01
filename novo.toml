@@ -1,6 +1,6 @@
 [package]
 name        = "dfu-nv"
-version     = "0.1.0"
+version     = "0.1.1"
 description = "Firmware update over USB and over serial: the USB DFU 1.1 class state machine with its requests and status codes, a signed image format with a CRC-32 and a signature slot the caller fills, the object-based serial bootloader protocol over frame-nv, and a host-side updater that drives either transport."
 license     = "Apache-2.0"
 
@@ -77,7 +77,7 @@ usb-nv = "^0.1.0"
 # It is named only by `dfucrc`, which is not in the device probe: the
 # probed modules take and answer a CRC as an `Int`, so a firmware that
 # has the value from its own hardware peripheral passes it in.
-crc-nv = "^0.1.4"
+crc-nv = "^0.2.0"
 
 # frame-nv for the serial transport's framing.
 #
@@ -86,4 +86,4 @@ crc-nv = "^0.1.4"
 # exactly what frame-nv is.  Using it rather than writing a fourth
 # framing layer is the point of having it — and `dfuserial` is
 # therefore about the PROTOCOL, not about finding the end of a packet.
-frame-nv = "^0.1.4"
+frame-nv = "^0.1.10"
